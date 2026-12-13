@@ -1,0 +1,9 @@
+{
+  "name": "velogrip-vendor",
+  "private": true,
+  "description": "Offline assets copied into the image for HyperFrames compositions",
+  "dependencies": {
+    "gsap": "3.15.0",
+    "@fontsource/heebo": "5.3.1"
+  }
+}

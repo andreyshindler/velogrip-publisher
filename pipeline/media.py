@@ -1,0 +1,177 @@
+"""FFmpeg / ffprobe helpers: probe, audio for whisper, frame grid, cut + frame to 9:16, final encode."""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import subprocess
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Sequence
+
+log = logging.getLogger(__name__)
+
+WIDTH, HEIGHT, FPS = 1080, 1920, 30
+LABEL_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+
+
+class PipelineError(RuntimeError):
+    pass
+
+
+def run(cmd: Sequence[str], *, cwd: Path | None = None, timeout: float | None = None,
+        env: dict | None = None, input_text: str | None = None) -> subprocess.CompletedProcess:
+    """Run a command; on failure raise PipelineError with the tail of its output."""
+    log.debug("$ %s", " ".join(map(str, cmd)))
+    try:
+        proc = subprocess.run(list(map(str, cmd)), cwd=cwd, env=env, timeout=timeout, input=input_text,
+                              stdin=None if input_text is not None else subprocess.DEVNULL,
+                              capture_output=True, text=True, errors="replace")
+    except FileNotFoundError as exc:
+        raise PipelineError(f"{cmd[0]} is not installed") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise PipelineError(f"{Path(str(cmd[0])).name} timed out after {timeout:.0f}s") from exc
+    if proc.returncode != 0:
+        tail = "\n".join((proc.stderr or proc.stdout).strip().splitlines()[-15:])
+        raise PipelineError(f"{Path(str(cmd[0])).name} failed (exit {proc.returncode}):\n{tail}")
+    return proc
+
+
+@dataclass
+class MediaInfo:
+    duration: float
+    width: int          # as displayed (rotation applied)
+    height: int
+    fps: float
+    has_audio: bool
+    video_codec: str
+    pix_fmt: str
+    audio_codec: str | None
+
+    @property
+    def orientation(self) -> str:
+        if self.height > self.width * 1.1:
+            return "portrait"
+        if self.width > self.height * 1.1:
+            return "landscape"
+        return "square"
+
+    def to_dict(self) -> dict:
+        return {**asdict(self), "orientation": self.orientation}
+
+
+def probe(path: Path) -> MediaInfo:
+    out = run(["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path]).stdout
+    data = json.loads(out)
+    video = next((s for s in data.get("streams", []) if s.get("codec_type") == "video"
+                  and not s.get("disposition", {}).get("attached_pic")), None)
+    if video is None:
+        raise PipelineError("the file has no video stream")
+    audio = next((s for s in data.get("streams", []) if s.get("codec_type") == "audio"), None)
+
+    width, height = int(video.get("width", 0)), int(video.get("height", 0))
+    rotation = 0
+    for side in video.get("side_data_list", []) or []:
+        if "rotation" in side:
+            rotation = int(float(side["rotation"]))
+    if "rotate" in video.get("tags", {}):
+        rotation = int(video["tags"]["rotate"])
+    if abs(rotation) % 180 == 90:
+        width, height = height, width
+
+    num, _, den = (video.get("avg_frame_rate") or "0/1").partition("/")
+    fps = float(num) / float(den or 1) if float(den or 1) else 0.0
+    duration = float(data.get("format", {}).get("duration") or video.get("duration") or 0)
+    if duration <= 0:
+        raise PipelineError("could not read the video duration")
+    return MediaInfo(duration=duration, width=width, height=height, fps=round(fps, 3),
+                     has_audio=audio is not None, video_codec=video.get("codec_name", ""),
+                     pix_fmt=video.get("pix_fmt", ""), audio_codec=audio.get("codec_name") if audio else None)
+
+
+def extract_audio(src: Path, wav: Path) -> None:
+    """16 kHz mono PCM, what whisper.cpp expects."""
+    run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", src, "-vn", "-ac", "1", "-ar", "16000",
+         "-c:a", "pcm_s16le", wav])
+
+
+def contact_sheet(src: Path, out: Path, duration: float, max_frames: int = 30, columns: int = 5) -> float:
+    """A grid of frames with their timestamps, so the editor can see the footage. Returns the interval."""
+    interval = max(1.0, math.ceil(duration / max_frames * 2) / 2)  # 0.5 s steps, at least 1 s
+    frames = max(1, min(max_frames, math.floor(duration / interval)))
+    rows = math.ceil(frames / columns)
+    cell = 360
+    label = (f"drawtext=fontfile={LABEL_FONT}:text='%{{pts\\:hms}}':x=8:y=8:fontsize=26:"
+             "fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=6")
+    vf = (f"fps=1/{interval},scale={cell}:{cell}:force_original_aspect_ratio=decrease,"
+          f"pad={cell}:{cell}:(ow-iw)/2:(oh-ih)/2:color=0x202020,{label},"
+          f"tile={columns}x{rows}:padding=4:margin=4:color=0x000000")
+    run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", src, "-vf", vf, "-frames:v", "1",
+         "-q:v", "4", out])
+    return interval
+
+
+def _frame_filter(framing: str, focus: float, tag: str = "") -> str:
+    """Filter chain that turns any input into 1080x1920. framing: 'crop' (fill, cut sides) or 'fit' (blurred bg).
+    tag keeps the internal pad labels unique when the chain is used once per segment."""
+    focus = min(1.0, max(0.0, focus))
+    if framing == "fit":
+        return (f"split=2[bg{tag}][fg{tag}];"
+                f"[bg{tag}]scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,crop={WIDTH}:{HEIGHT},"
+                f"boxblur=24:4,eq=brightness=-0.08[bgb{tag}];"
+                f"[fg{tag}]scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease[fgs{tag}];"
+                f"[bgb{tag}][fgs{tag}]overlay=(W-w)/2:(H-h)/2")
+    return (f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
+            f"crop={WIDTH}:{HEIGHT}:x=(iw-{WIDTH})*{focus:.3f}:y=(ih-{HEIGHT})/2")
+
+
+def cut_and_frame(src: Path, out: Path, segments: Sequence[tuple[float, float]], *, has_audio: bool,
+                  framing: str = "crop", focus: float = 0.5) -> float:
+    """Cut the segments out of the source, join them, frame to 1080x1920@30. Returns the output length."""
+    if not segments:
+        raise PipelineError("no segments to cut")
+    parts: list[str] = []
+    labels: list[str] = []
+    fade = 0.03
+    for i, (start, end) in enumerate(segments):
+        length = end - start
+        parts.append(f"[0:v]trim=start={start:.3f}:end={end:.3f},setpts=PTS-STARTPTS,"
+                     f"{_frame_filter(framing, focus, tag=str(i))},"
+                     f"fps={FPS},setsar=1,format=yuv420p[v{i}]")
+        if has_audio:
+            parts.append(f"[0:a]atrim=start={start:.3f}:end={end:.3f},asetpts=PTS-STARTPTS,"
+                         f"aresample=48000,aformat=channel_layouts=stereo,"
+                         f"afade=t=in:d={fade},afade=t=out:st={max(0.0, length - fade):.3f}:d={fade}[a{i}]")
+            labels.append(f"[v{i}][a{i}]")
+        else:
+            labels.append(f"[v{i}]")
+    n = len(segments)
+    if has_audio:
+        parts.append(f"{''.join(labels)}concat=n={n}:v=1:a=1[v][a]")
+        maps = ["-map", "[v]", "-map", "[a]"]
+    else:
+        parts.append(f"{''.join(labels)}concat=n={n}:v=1:a=0[v]")
+        maps = ["-map", "[v]"]
+
+    cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", src]
+    if not has_audio:  # always ship an audio track; Instagram and the mixer both expect one
+        cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
+        maps += ["-map", "1:a", "-shortest"]
+    cmd += ["-filter_complex", ";".join(parts), *maps,
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", out]
+    run(cmd)
+    return probe(out).duration
+
+
+def finalize(rendered: Path, out: Path) -> MediaInfo:
+    """Instagram-friendly container: H.264 yuv420p, AAC 48 kHz stereo, moov atom first."""
+    info = probe(rendered)
+    video = (["-c:v", "copy"] if info.video_codec == "h264" and info.pix_fmt == "yuv420p"
+             else ["-c:v", "libx264", "-preset", "medium", "-crf", "19", "-pix_fmt", "yuv420p",
+                   "-profile:v", "high"])
+    audio = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"] if info.has_audio else ["-an"]
+    run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", rendered, "-map", "0:v:0", "-map", "0:a:0?",
+         *video, *audio, "-movflags", "+faststart", out])
+    return probe(out)

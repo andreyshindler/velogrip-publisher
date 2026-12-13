@@ -1,0 +1,24 @@
+# docker compose build                      # first time and after code changes (~10 min the first time)
+# docker compose run --rm reels download-models
+# docker compose run --rm reels doctor
+# docker compose run --rm reels reel /app/jobs/in/clip.mp4 --prompt "ריל של 20 שניות"
+services:
+  reels:
+    build:
+      context: .
+      args:
+        WHISPER_NATIVE: "ON"     # OFF if you build the image on another machine than the VPS
+    image: velogrip-publisher:latest
+    env_file: .env
+    environment:
+      JOBS_DIR: /app/jobs
+      MODELS_DIR: /models
+    volumes:
+      - ./jobs:/app/jobs          # job folders + jobs/in (drop clips here) + jobs/out (finished reels)
+      - ./models:/models          # whisper models (~600 MB), downloaded once
+      - ./assets:/app/assets:ro   # brand.json, logo.png (edit without rebuilding)
+    init: false                   # tini is already the entrypoint
+    shm_size: 1gb                 # headless Chrome needs more than Docker's 64 MB default
+    # Leave headroom for the other services on the VPS:
+    # cpus: "3"
+    # mem_limit: 6g

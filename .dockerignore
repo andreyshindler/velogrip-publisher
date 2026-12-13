@@ -1,0 +1,12 @@
+.git
+.env
+.env.*
+jobs/
+models/
+out/
+**/__pycache__
+*.mp4
+*.mov
+*.wav
+*.bin
+tests/fixtures/

@@ -1,0 +1,161 @@
+"""Pipeline steps and the command line.
+
+    python -m pipeline.run SOURCE [--prompt TEXT] [--out reel.mp4] [--music track.mp3] ...
+
+SOURCE is a video file or a link (YouTube, Instagram, Drive …). In Docker:
+
+    docker compose run --rm reels reel /app/jobs/in/clip.mp4 --prompt "ריל של 20 שניות" --out /app/jobs/out/reel.mp4
+
+The bot uses the same two steps: prepare() once per video, draft() for every (re-)edit.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import shutil
+import sys
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+from . import compose, config, download, editor, media, render, transcribe
+from . import plan as plan_mod
+from .jobs import Job, temporary_job
+from .media import MediaInfo, PipelineError
+from .plan import EditPlan
+
+log = logging.getLogger("pipeline")
+
+
+def prepare(job: Job, source: str, settings: config.Settings, *, language: str | None = None,
+            transcript: Path | None = None) -> dict:
+    """Download/copy the footage, probe it, transcribe it, make the frame grid. Saved in the job folder."""
+    t0 = time.monotonic()
+    src = download.fetch(source, job.path)
+    info = media.probe(src)
+    if info.duration > 15 * 60:
+        raise PipelineError(f"the video is {info.duration / 60:.0f} minutes long; send at most 15 minutes")
+
+    if transcript is not None:                       # tests / re-runs: reuse a transcript
+        words = transcribe.load(transcript)
+    elif info.has_audio:
+        media.extract_audio(src, job.file("audio.wav"))
+        words = transcribe.transcribe(job.file("audio.wav"), settings, language)
+        job.file("audio.wav").unlink(missing_ok=True)
+    else:
+        words = []
+    transcribe.save(words, job.file("transcript.json"))
+
+    interval = media.contact_sheet(src, job.file("contact.jpg"), info.duration)
+    meta = {"source": src.name, "info": info.to_dict(), "contact_interval": interval,
+            "words": len(words), "prepare_seconds": round(time.monotonic() - t0, 1)}
+    job.write_json("meta.json", meta)
+    log.info("prepared %s: %.1fs %s, %d words", src.name, info.duration, info.orientation, len(words))
+    return meta
+
+
+def _info(meta: dict) -> MediaInfo:
+    data = {k: v for k, v in meta["info"].items() if k != "orientation"}
+    return MediaInfo(**data)
+
+
+def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedback: str = "",
+          music: Path | None = None, max_seconds: float | None = None, plan_override: dict | None = None) -> dict:
+    """Plan (or re-plan) the edit and render draft.mp4. Returns a summary for the bot / CLI."""
+    t0 = time.monotonic()
+    meta = job.read_json("meta.json")
+    info = _info(meta)
+    words = transcribe.load(job.file("transcript.json"))
+    max_seconds = min(max_seconds or settings.max_seconds, settings.max_seconds)
+    previous = None
+    if job.file("plan.json").exists():
+        previous = plan_mod.from_dict(job.read_json("plan.json"), source_duration=info.duration,
+                                      max_seconds=max_seconds)
+
+    if plan_override is not None:
+        plan = plan_mod.from_dict(plan_override, source_duration=info.duration, max_seconds=max_seconds)
+    else:
+        plan = editor.make_plan(job_dir=job.path, settings=settings, instruction=instruction, info=info,
+                                words=words, interval=meta["contact_interval"], max_seconds=max_seconds,
+                                previous=previous if feedback else None, feedback=feedback)
+    job.write_json("plan.json", plan.to_dict())
+    t_plan = time.monotonic()
+
+    src = job.file(meta["source"])
+    duration = media.cut_and_frame(src, job.file("edit.mp4"), [(s.start, s.end) for s in plan.segments],
+                                   has_audio=info.has_audio, framing=plan.framing, focus=plan.crop_focus)
+    project = job.file("hf")
+    compose.write_project(project, plan=plan, words=words, edit_mp4=job.file("edit.mp4"), duration=duration,
+                          vendor_dir=settings.vendor_dir, assets_dir=settings.assets_dir, brand=settings.brand,
+                          music=music)
+    errors = render.lint(project, settings)
+    if errors:
+        log.warning("lint reported %d error(s); rendering anyway", len(errors))
+    t_render = time.monotonic()
+    render.render(project, job.file("rendered.mp4"), settings)
+    final = media.finalize(job.file("rendered.mp4"), job.file("draft.mp4"))
+    job.file("rendered.mp4").unlink(missing_ok=True)
+
+    summary = {
+        "job": job.id,
+        "draft": str(job.file("draft.mp4")),
+        "duration": round(final.duration, 2),
+        "size_mb": round(job.file("draft.mp4").stat().st_size / 1e6, 1),
+        "caption": plan.full_caption(),
+        "summary": plan.summary,
+        "segments": [asdict(s) for s in plan.segments],
+        "timing": {"plan": round(t_plan - t0, 1), "cut+compose": round(t_render - t_plan, 1),
+                   "render": round(time.monotonic() - t_render, 1)},
+    }
+    job.write_json("draft.json", summary)
+    return summary
+
+
+# ------------------------------------------------------------------------------- CLI
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="pipeline.run", description="Turn a riding clip into a captioned reel.")
+    ap.add_argument("source", help="video file or link")
+    ap.add_argument("--prompt", default="", help='instruction, e.g. "ריל של 20 שניות עם כתוביות"')
+    ap.add_argument("--out", type=Path, help="where to copy the finished reel (default: jobs/out/<job>.mp4)")
+    ap.add_argument("--music", type=Path, help="music file to mix under the footage")
+    ap.add_argument("--language", help="speech language for whisper (default he; 'auto' to detect)")
+    ap.add_argument("--max-seconds", type=float, help="upper limit for the reel length")
+    ap.add_argument("--editor", choices=["claude", "auto"], help="claude = AI edit (default), auto = no AI")
+    ap.add_argument("--plan", type=Path, help="use this plan.json instead of asking the editor")
+    ap.add_argument("--transcript", type=Path, help="reuse a transcript.json instead of running whisper")
+    ap.add_argument("--keep", action="store_true", help="keep the job folder (for debugging)")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args(argv)
+
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s", datefmt="%H:%M:%S")
+    settings = config.load()
+    if args.editor:
+        settings = config.Settings(**{**settings.__dict__, "editor": args.editor})
+
+    try:
+        with temporary_job(settings.jobs_dir, keep=args.keep) as job:
+            prepare(job, args.source, settings, language=args.language, transcript=args.transcript)
+            override = json.loads(args.plan.read_text(encoding="utf-8")) if args.plan else None
+            result = draft(job, settings, instruction=args.prompt, music=args.music,
+                           max_seconds=args.max_seconds, plan_override=override)
+            out = args.out or settings.jobs_dir / "out" / f"{job.id}.mp4"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(job.file("draft.mp4"), out)
+            out.with_suffix(".json").write_text(
+                json.dumps({**result, "draft": str(out), "plan": job.read_json("plan.json")},
+                           ensure_ascii=False, indent=2), encoding="utf-8")
+            result["draft"] = str(out)
+            if args.keep:
+                result["job_dir"] = str(job.path)
+    except PipelineError as exc:
+        log.error("%s", exc)
+        return 1
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

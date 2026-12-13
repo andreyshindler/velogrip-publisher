@@ -1,0 +1,77 @@
+"""Settings from environment variables (with defaults that match the Docker image)."""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _env(name: str, default: str) -> str:
+    value = os.environ.get(name, "").strip()
+    return value or default
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(_env(name, str(default)))
+    except ValueError:
+        return default
+
+
+@dataclass(frozen=True)
+class Settings:
+    jobs_dir: Path
+    models_dir: Path
+    vendor_dir: Path
+    assets_dir: Path
+    whisper_bin: str
+    whisper_model: str
+    whisper_threads: int
+    language: str
+    editor: str  # "claude" or "auto" (no LLM, heuristic plan)
+    claude_bin: str
+    claude_model: str
+    claude_timeout: int
+    hyperframes_bin: str
+    render_workers: str
+    render_quality: str
+    max_seconds: float
+    brand: dict = field(default_factory=dict)
+
+    @property
+    def whisper_model_path(self) -> Path:
+        name = self.whisper_model
+        return Path(name) if "/" in name else self.models_dir / f"ggml-{name}.bin"
+
+    @property
+    def vad_model_path(self) -> Path:
+        return self.models_dir / "ggml-silero-v5.1.2.bin"
+
+
+def load() -> Settings:
+    assets = Path(_env("ASSETS_DIR", str(ROOT / "assets")))
+    brand_file = assets / "brand.json"
+    brand = json.loads(brand_file.read_text(encoding="utf-8")) if brand_file.exists() else {}
+    return Settings(
+        jobs_dir=Path(_env("JOBS_DIR", str(ROOT / "jobs"))),
+        models_dir=Path(_env("MODELS_DIR", str(ROOT / "models"))),
+        vendor_dir=Path(_env("VELOGRIP_VENDOR_DIR", str(ROOT / "vendor"))),
+        assets_dir=assets,
+        whisper_bin=_env("WHISPER_BIN", "whisper-cli"),
+        whisper_model=_env("WHISPER_MODEL", "large-v3-turbo-q5_0"),
+        whisper_threads=int(_env("WHISPER_THREADS", str(os.cpu_count() or 2))),
+        language=_env("REEL_LANGUAGE", "he"),
+        editor=_env("REEL_EDITOR", "claude"),
+        claude_bin=_env("CLAUDE_BIN", "claude"),
+        claude_model=_env("CLAUDE_MODEL", ""),
+        claude_timeout=int(_env("CLAUDE_TIMEOUT", "420")),
+        hyperframes_bin=_env("HYPERFRAMES_BIN", "hyperframes"),
+        render_workers=_env("RENDER_WORKERS", "auto"),
+        render_quality=_env("RENDER_QUALITY", "looks"),
+        max_seconds=_env_float("REEL_MAX_SECONDS", 90.0),
+        brand=brand,
+    )
