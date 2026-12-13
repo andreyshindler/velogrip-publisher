@@ -53,9 +53,13 @@ Each segment at least 1s. Never cut in the middle of a spoken word.
 - `framing`: portrait source → "crop". Landscape source → "crop" with `crop_focus` (0 = left, 1 = right) \
 placed on the rider, or "fit" (whole frame on a blurred background) when the whole frame matters.
 - `hook`: a punchy on-screen title for the first `hook_seconds`, in Hebrew, at most 6 words; "" for none.
-- `caption_lines`: only if there is real speech in the kept segments. The spoken words, corrected, in the \
-language spoken, 2–5 words per line, with source timestamps taken from the transcript. Otherwise [] and \
-`captions`: false.
+- `caption_lines`: only if there is real speech in the kept segments. Every spoken word, in the language \
+spoken, 2–5 words per line, with source timestamps taken from the transcript. Otherwise [] and \
+`captions`: false. Keep the rider's voice exactly: exclamations, repeated sounds and slang are the emotion \
+of the clip — "או או", "איי איי איי", "וואו", "יאללה", "אחי", "וואלה", "אוף", and swear words like \
+"סעמק" stay, spelled as said; never drop or tone down a word. Fix only words that are clearly misheard, \
+from context; a short odd word right after an exclamation is often a misheard exclamation or slang \
+(whisper hears "סעמק" as "שמור", "שמר" or "סמר": "אך שמור", "אח שמר" → "אח סעמק").
 - `original_volume` 0–2 (1 = unchanged); `music_volume` 0–1.5, used only if the owner supplied music.
 - `ig_caption`: Instagram caption in Hebrew, 1–3 short sentences, warm and direct, at most one emoji, may \
 end with a soft call to book a lesson. No phone numbers, links or prices unless the instruction gives them.
