@@ -59,7 +59,7 @@ spoken, 2–5 words per line, with source timestamps taken from the transcript. 
 of the clip — "או או", "איי איי איי", "וואו", "יאללה", "אחי", "וואלה", "אוף", and swear words like \
 "סעמק" stay, spelled as said; never drop or tone down a word. Fix only words that are clearly misheard, \
 from context; a short odd word right after an exclamation is often a misheard exclamation or slang \
-(whisper hears "סעמק" as "שמור", "שמר" or "סמר": "אך שמור", "אח שמר" → "אח סעמק").
+(whisper hears "סעמק" as "סעמך", "שמור", "שמר" or "סמר": "אך שמור", "אח שמר" → "אח סעמק").
 - `original_volume` 0–2 (1 = unchanged); `music_volume` 0–1.5, used only if the owner supplied music.
 - `ig_caption`: Instagram caption in Hebrew, 1–3 short sentences, warm and direct, at most one emoji, may \
 end with a soft call to book a lesson. No phone numbers, links or prices unless the instruction gives them.

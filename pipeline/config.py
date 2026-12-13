@@ -15,6 +15,14 @@ def _env(name: str, default: str) -> str:
     return value or default
 
 
+WHISPER_PROMPT = "או או, איי איי איי, וואו, יאללה, אחי, סעמק, אוף, וואלה."
+
+
+def _whisper_prompt() -> str:
+    value = _env("WHISPER_PROMPT", WHISPER_PROMPT)
+    return "" if value.lower() in ("0", "off", "none") else value
+
+
 def _env_float(name: str, default: float) -> float:
     try:
         return float(_env(name, str(default)))
@@ -32,6 +40,7 @@ class Settings:
     whisper_model: str
     whisper_threads: int
     whisper_vad: bool
+    whisper_prompt: str   # vocabulary hint for Hebrew clips ("" = none)
     language: str
     editor: str  # "claude" or "auto" (no LLM, heuristic plan)
     claude_bin: str
@@ -67,6 +76,8 @@ def load() -> Settings:
         whisper_threads=int(_env("WHISPER_THREADS", str(os.cpu_count() or 2))),
         # VAD is faster, but whisper.cpp misplaces the first word after a pause by seconds; off by default
         whisper_vad=_env("WHISPER_VAD", "0").strip().lower() in ("1", "true", "yes"),
+        # Without this hint whisper drops the rider's exclamations ("איי איי איי") and hears "סעמק" as "שמר"
+        whisper_prompt=_whisper_prompt(),
         language=_env("REEL_LANGUAGE", "he"),
         editor=_env("REEL_EDITOR", "claude"),
         claude_bin=_env("CLAUDE_BIN", "claude"),

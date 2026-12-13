@@ -50,15 +50,32 @@ def transcribe(wav: Path, settings: Settings, language: str | None = None,
     model = settings.whisper_model_path
     if not model.exists():
         raise PipelineError(f"whisper model not found: {model}. Run: docker compose run --rm reels download-models")
+    lang = language or settings.language
+    hint = settings.whisper_prompt if lang.startswith("he") else ""   # the hint is Hebrew slang
+    if not hint:
+        return _whisper(wav, settings, lang, "", progress)
+    # The hint brings back exclamations and slang whisper otherwise drops or mishears, but on wind noise
+    # whisper can recite the hint itself ("סעמק, אוף, וואלה" in a loop): then go again without it.
+    words = _whisper(wav, settings, lang, hint, progress)
+    if not echoes_prompt(words, hint):
+        return words
+    log.warning("whisper recited the vocabulary hint; transcribing again without it")
+    return _whisper(wav, settings, lang, "", None)   # rare (noise only): the bar waits at the step's end
+
+
+def _whisper(wav: Path, settings: Settings, lang: str, hint: str,
+             progress: Callable[[float], None] | None) -> list[Word]:
     out_base = wav.with_suffix("")
-    cmd = [settings.whisper_bin, "-m", model, "-f", wav,
-           "-l", language or settings.language, "-t", settings.whisper_threads,
+    cmd = [settings.whisper_bin, "-m", settings.whisper_model_path, "-f", wav,
+           "-l", lang, "-t", settings.whisper_threads,
            "-ml", "1", "-sow",          # one word per segment → word timestamps
            "-sns",                      # suppress non-speech tokens ([music], ♪ …)
            "-ojf", "-of", out_base, "-np", "-pp"]
     preset = dtw_preset(settings.whisper_model)
     if preset:   # token timestamps aligned on the audio (DTW): the word timing the captions follow
         cmd += ["-dtw", preset, "-nfa"]          # DTW does not work with flash attention
+    if hint:
+        cmd += ["--prompt", hint]
     if settings.whisper_vad and settings.vad_model_path.exists():
         cmd += ["--vad", "-vm", settings.vad_model_path]
     def on_line(line: str) -> bool:
@@ -69,6 +86,27 @@ def transcribe(wav: Path, settings: Settings, language: str | None = None,
 
     run(cmd, timeout=60 * 60, on_line=on_line)
     return parse_whisper_json(out_base.with_suffix(".json"))
+
+
+def echoes_prompt(words: list[Word], prompt: str) -> bool:
+    """True if the transcript recites the prompt: 4 of its entries in a row in the prompt's order, or
+    3 in a row twice ("סעמק אוף וואלה … סעמק אוף וואלה"). Repeats of one word ("איי איי איי") count once;
+    a single "או או איי איי איי וואו" is speech."""
+    entries = [_norm(e).split() for e in prompt.split(",")]
+    index = {w: i for i, e in enumerate(entries) for w in e}
+    seq: list[int | None] = []
+    for w in words:
+        i = index.get(_norm(w.text))
+        if seq and i is not None and i == seq[-1]:
+            continue
+        seq.append(i)
+    streak, threes = 1, 0
+    for a, b in zip(seq, seq[1:]):
+        streak = streak + 1 if a is not None and b == a + 1 else 1
+        if streak >= 4:
+            return True
+        threes += streak == 3
+    return threes >= 2
 
 
 def parse_whisper_json(path: Path) -> list[Word]:
