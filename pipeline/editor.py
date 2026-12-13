@@ -139,13 +139,17 @@ def ask_claude(prompt: str, job_dir: Path, settings: Settings) -> tuple[dict | s
            "--json-schema", json.dumps(PLAN_SCHEMA)]
     if settings.claude_model:
         cmd += ["--model", settings.claude_model]
-    proc = run(cmd, cwd=job_dir, timeout=settings.claude_timeout, input_text=prompt, env=dict(os.environ))
+    proc = run(cmd, cwd=job_dir, timeout=settings.claude_timeout, input_text=prompt, env=dict(os.environ),
+               check=False)
     try:
         envelope = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
-        raise PipelineError(f"claude returned non-JSON output: {proc.stdout[-300:]}") from exc
-    if envelope.get("is_error") or envelope.get("subtype") not in (None, "success"):
-        raise PipelineError(f"claude failed: {envelope.get('subtype')} {str(envelope.get('result'))[:300]}")
+        tail = "\n".join((proc.stderr or proc.stdout).strip().splitlines()[-15:])
+        raise PipelineError(f"claude failed (exit {proc.returncode}):\n{tail}") from exc
+    if proc.returncode != 0 or envelope.get("is_error") or envelope.get("subtype") not in (None, "success"):
+        # The CLI puts the human-readable reason (bad token, rate limit, ...) in "result"
+        reason = envelope.get("result") or envelope.get("terminal_reason") or envelope.get("subtype")
+        raise PipelineError(f"claude failed (exit {proc.returncode}): {str(reason)[:500]}")
     structured = envelope.get("structured_output")
     if isinstance(structured, dict):
         return structured, envelope

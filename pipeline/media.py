@@ -21,8 +21,8 @@ class PipelineError(RuntimeError):
 
 
 def run(cmd: Sequence[str], *, cwd: Path | None = None, timeout: float | None = None,
-        env: dict | None = None, input_text: str | None = None) -> subprocess.CompletedProcess:
-    """Run a command; on failure raise PipelineError with the tail of its output."""
+        env: dict | None = None, input_text: str | None = None, check: bool = True) -> subprocess.CompletedProcess:
+    """Run a command; on failure (unless check=False) raise PipelineError with the tail of its output."""
     log.debug("$ %s", " ".join(map(str, cmd)))
     try:
         proc = subprocess.run(list(map(str, cmd)), cwd=cwd, env=env, timeout=timeout, input=input_text,
@@ -32,7 +32,7 @@ def run(cmd: Sequence[str], *, cwd: Path | None = None, timeout: float | None = 
         raise PipelineError(f"{cmd[0]} is not installed") from exc
     except subprocess.TimeoutExpired as exc:
         raise PipelineError(f"{Path(str(cmd[0])).name} timed out after {timeout:.0f}s") from exc
-    if proc.returncode != 0:
+    if check and proc.returncode != 0:
         tail = "\n".join((proc.stderr or proc.stdout).strip().splitlines()[-15:])
         raise PipelineError(f"{Path(str(cmd[0])).name} failed (exit {proc.returncode}):\n{tail}")
     return proc
