@@ -596,6 +596,7 @@ def build_app(settings: BotSettings, ps: pipeline_config.Settings) -> Applicatio
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("apscheduler").setLevel(logging.WARNING)  # deploy-report runs every 5 s
     settings = load()
     ps = pipeline_config.load()
     ps.jobs_dir.mkdir(parents=True, exist_ok=True)
