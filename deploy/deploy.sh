@@ -119,6 +119,13 @@ deploy() {
     rollback "the new image fails its smoke test"; return
   fi
 
+  # The optional local Bot API server (compose profile "bigfiles"): apply changes to its settings too,
+  # but only if it is in use, and never fail the deploy over it.
+  if [ -n "$(compose --profile bigfiles ps -q telegram-bot-api 2>/dev/null)" ]; then
+    echo "== update the local Bot API server"
+    compose --profile bigfiles up -d --no-build telegram-bot-api || echo "!! could not update telegram-bot-api"
+  fi
+
   echo "== restart bot"
   local since
   since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"

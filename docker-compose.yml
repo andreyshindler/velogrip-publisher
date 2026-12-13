@@ -49,10 +49,21 @@ services:
     image: aiogram/telegram-bot-api:latest
     profiles: ["bigfiles"]
     restart: unless-stopped
+    # The server saves downloads as owner-only files (mode 600). Run it as the bot's user (APP_UID),
+    # not the image's own uid 101, or the bot cannot read what it saved on the shared volume.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        (id velogrip >/dev/null 2>&1 ||
+        (addgroup -g "$$APP_UID" velogrip && adduser -D -H -G velogrip -u "$$APP_UID" velogrip)) &&
+        mkdir -p "$$TELEGRAM_TEMP_DIR" &&
+        chown -R velogrip:velogrip "$$TELEGRAM_WORK_DIR" "$$TELEGRAM_TEMP_DIR" &&
+        exec telegram-bot-api --local --http-port=8081 --dir="$$TELEGRAM_WORK_DIR" --temp-dir="$$TELEGRAM_TEMP_DIR"
+        --username=velogrip --groupname=velogrip
     environment:
+      APP_UID: ${APP_UID:-1000}
       TELEGRAM_API_ID: ${TELEGRAM_API_ID:-}
       TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:-}
-      TELEGRAM_LOCAL: "1"
     volumes:
       - tg-bot-api:/var/lib/telegram-bot-api
 

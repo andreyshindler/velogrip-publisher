@@ -20,6 +20,7 @@ echo "compose $*" >> "$CALLS"
 case "$1" in
   build) [ "${FAKE_BUILD_FAIL:-0}" = 1 ] && { echo "build exploded"; exit 1; } ;;
   logs)  [ "${FAKE_NO_READY:-0}" = 1 ] || echo "INFO bot: bot ready (version x)" ;;
+  --profile) [ "$3" = ps ] && [ "${FAKE_TGAPI:-0}" = 1 ] && echo c0ffee ;;
 esac
 exit 0
 EOF
@@ -105,4 +106,12 @@ commit "v5 fixed"
 AUTO=1 "$VPS/deploy/deploy.sh" || fail "fix not deployed"
 [ "$(head_msg)" = "v5 fixed" ] || fail "fix not checked out"
 echo "✓ next merge deploys normally"
+grep -q "compose --profile bigfiles up" "$CALLS" && fail "local Bot API server touched while not in use"
+
+# 8. the local Bot API server, when it runs, gets the new settings too
+: > "$CALLS"
+commit "v6 server settings"
+FAKE_TGAPI=1 AUTO=1 "$VPS/deploy/deploy.sh" || fail "deploy with the local server failed"
+grep -q "compose --profile bigfiles up -d --no-build telegram-bot-api" "$CALLS" || fail "local server not updated"
+echo "✓ local Bot API server updated when in use"
 echo "ALL GOOD"

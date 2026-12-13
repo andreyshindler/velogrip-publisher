@@ -49,6 +49,7 @@ class FakeServices:
         self.next_message = 100
         self.calls: list[tuple[str, dict, dict]] = []     # (method, fields, files)
         self.files: dict[str, Path] = {}
+        self.local_files = False        # like `telegram-bot-api --local`: getFile returns an absolute path
         self.ig: dict = {"containers": {}, "published": [], "uploads": {}}
         self.httpd: ThreadingHTTPServer | None = None
 
@@ -195,7 +196,8 @@ class _Handler(BaseHTTPRequestHandler):
             fid = fields["file_id"]
             path = fake.files[fid]
             return self._send({"ok": True, "result": {"file_id": fid, "file_unique_id": fid + "u",
-                                                      "file_size": path.stat().st_size, "file_path": fid}})
+                                                      "file_size": path.stat().st_size if path.exists() else 1,
+                                                      "file_path": str(path) if fake.local_files else fid}})
         if method in ("sendMessage", "sendVideo", "editMessageText", "editMessageReplyMarkup"):
             chat_id = int(fields.get("chat_id") or 0)
             with fake.lock:

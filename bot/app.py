@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import shutil
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -358,10 +359,21 @@ async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     state = JobState(job.id, msg.chat_id, instruction=(msg.caption or "").strip())
     state.save(_jobs_dir(context))
     ext = Path(getattr(video, "file_name", None) or "clip.mp4").suffix.lower() or ".mp4"
+    target = job.file(f"upload{ext}")
     try:
         tg_file = await context.bot.get_file(video.file_id, read_timeout=300)
-        await tg_file.download_to_drive(job.file(f"upload{ext}"), read_timeout=600)
-    except TelegramError as exc:
+        saved = Path(tg_file.file_path or "")
+        if _bs(context).local_mode and saved.is_absolute():
+            # Local Bot API server: the file is already on the shared volume. Take it from there
+            # (a clear error if it cannot be read, instead of an HTTP 404) and free the server's copy.
+            await asyncio.to_thread(shutil.copyfile, saved, target)
+            try:
+                saved.unlink(missing_ok=True)
+            except OSError:
+                log.warning("could not delete %s on the Bot API server volume", saved)
+        else:
+            await tg_file.download_to_drive(target, read_timeout=600)
+    except (TelegramError, OSError) as exc:
         job.cleanup()
         if "too big" in str(exc).lower():
             await msg.reply_text(texts.TOO_BIG.format(limit=limit))
