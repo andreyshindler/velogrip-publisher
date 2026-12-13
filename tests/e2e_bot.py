@@ -1,0 +1,143 @@
+"""End-to-end bot test with the real pipeline and fake Telegram + Instagram. Run inside the Docker image:
+
+    docker compose run --rm -e REEL_EDITOR=auto reels python -m tests.e2e_bot /app/jobs/in/clip.mp4
+
+It plays the owner: sends a clip, asks for a re-edit, edits the caption, schedules and unschedules,
+publishes, and checks a stranger is ignored and a too-big file is refused.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+import traceback
+from pathlib import Path
+
+from tests.fake_services import FakeServices
+
+OWNER, STRANGER = 42, 7
+
+
+def scenario(fake: FakeServices, clip: Path, jobs_dir: Path) -> None:
+    def said(text_part, after=0, method=None, timeout=900):
+        return fake.wait_for(lambda m, f, _: (method is None or m == method) and text_part in
+                             (f.get("text") or f.get("caption") or ""), timeout=timeout, after=after)
+
+    def buttons(fields) -> dict:
+        markup = json.loads(fields["reply_markup"])
+        return {b["callback_data"].split(":")[0]: b["callback_data"] for row in markup["inline_keyboard"] for b in row}
+
+    fake.send_text(STRANGER, "/start")
+    fake.send_text(OWNER, "/start")
+    said("שלום! אני הבוט של VeloGrip")
+    print("✓ /start")
+
+    mark = len(fake.calls)
+    fake.send_video(OWNER, clip, caption="ריל קצר עם כתוביות")
+    i, (_, draft1, files) = fake.wait_for(lambda m, f, _: m == "sendVideo", after=mark, timeout=900)
+    assert files.get("video", 0) > 10_000, files
+    assert "טיוטה" in draft1["caption"], draft1["caption"]
+    stages = " ".join(fake.bot_texts(mark))
+    for stage in ("מוריד", "מרנדר"):
+        assert stage in stages, stages
+    btn = buttons(draft1)
+    job_id = btn["pub"].split(":")[1]
+    assert (jobs_dir / job_id / "draft.mp4").exists()
+    print("✓ draft 1 sent", job_id, f"{files['video'] / 1e6:.1f} MB")
+
+    mark = len(fake.calls)
+    fake.press(OWNER, btn["re"], draft1["_mid"])
+    said("מה לשנות", after=mark)
+    fake.send_text(OWNER, "בלי כותרת בבקשה")
+    i, (_, draft2, _) = fake.wait_for(lambda m, f, _: m == "sendVideo", after=mark, timeout=900)
+    assert "טיוטה 2" in draft2["caption"], draft2["caption"]
+    fake.wait_for(lambda m, f, _: m == "editMessageReplyMarkup" and int(f["message_id"]) == draft1["_mid"], after=mark)
+    btn = buttons(draft2)
+    print("✓ re-edit → draft 2, old buttons removed")
+
+    mark = len(fake.calls)
+    fake.press(OWNER, btn["cap"], draft2["_mid"])
+    said("שלח את הכיתוב החדש", after=mark)
+    fake.send_text(OWNER, "כיתוב חדש לבדיקה #mtb")
+    said("הכיתוב עודכן", after=mark)
+    print("✓ caption edited")
+
+    mark = len(fake.calls)
+    fake.press(OWNER, btn["sch"], draft2["_mid"])
+    said("מתי לפרסם", after=mark)
+    fake.send_text(OWNER, "פעם 19:00")
+    said("🤔", after=mark)
+    fake.send_text(OWNER, "מחר 10:00")
+    _, (_, sched, _) = said("מתוזמן ל", after=mark)
+    state = json.loads((jobs_dir / job_id / "state.json").read_text())
+    assert state["status"] == "scheduled" and state["scheduled_at"], state
+    print("✓ scheduled:", sched["text"].splitlines()[0])
+
+    mark = len(fake.calls)
+    fake.press(OWNER, buttons(sched)["unsch"], sched["_mid"])
+    _, (_, unsch, _) = said("התזמון בוטל", after=mark)
+    print("✓ unscheduled")
+
+    mark = len(fake.calls)
+    fake.press(OWNER, buttons(unsch)["pub"], unsch["_mid"])
+    _, (_, confirm, _) = said("לפרסם עכשיו", after=mark)
+    fake.press(OWNER, buttons(confirm)["yes"], confirm["_mid"])
+    _, (_, done, _) = said("פורסם", after=mark, timeout=120)
+    assert "instagram.com/reel/" in done["text"], done["text"]
+    container = fake.ig["containers"]["c1"]
+    assert container["caption"] == "כיתוב חדש לבדיקה #mtb", container
+    assert fake.ig["uploads"]["c1"]["bytes"] > 10_000
+    assert not (jobs_dir / job_id).exists(), "job folder should be deleted after publishing"
+    print("✓ published:", done["text"].splitlines()[-1])
+
+    mark = len(fake.calls)
+    fake.press(OWNER, btn["pub"], draft2["_mid"])
+    fake.wait_for(lambda m, f, _: m == "answerCallbackQuery" and "כבר לא קיימת" in f.get("text", ""), after=mark)
+    print("✓ old button on a published job → 'no longer exists'")
+
+    mark = len(fake.calls)
+    fake.send_video(OWNER, clip, size=30_000_000)
+    said("גדול מ-20MB", after=mark)
+    print("✓ too-big upload refused")
+
+    assert not [c for c in fake.calls if str(c[1].get("chat_id")) == str(STRANGER)], "stranger got a reply"
+    print("✓ stranger ignored")
+
+
+async def main(clip: Path) -> None:
+    fake = FakeServices.start()
+    os.environ.update(TELEGRAM_BOT_TOKEN="123:fake", TELEGRAM_ALLOWED_USER_ID=str(OWNER),
+                      TELEGRAM_API_URL=fake.url, TELEGRAM_LOCAL_MODE="0",
+                      IG_ACCESS_TOKEN="fake", IG_USER_ID="17841455829983821",
+                      IG_GRAPH_URL=f"{fake.url}/graph", IG_RUPLOAD_URL=f"{fake.url}/rupload")
+    from bot import config as bot_config
+    from bot.app import build_app, post_init, post_stop
+    from pipeline import config as pipeline_config
+
+    ps = pipeline_config.load()
+    app = build_app(bot_config.load(), ps)
+    await app.initialize()
+    await app.start()
+    await post_init(app)
+    await app.updater.start_polling(poll_interval=0.05, timeout=1)
+    try:
+        await asyncio.to_thread(scenario, fake, clip, ps.jobs_dir)
+        print("ALL GOOD")
+    except BaseException:
+        traceback.print_exc()
+        print("last bot calls:")
+        for m, f, _ in fake.calls[-12:]:
+            print("  ", m, {k: str(v)[:90] for k, v in f.items() if k in ("text", "caption", "message_id", "_mid")})
+        raise
+    finally:
+        await app.updater.stop()
+        await app.stop()
+        await post_stop(app)
+        await app.shutdown()
+        fake.stop()
+
+
+if __name__ == "__main__":
+    asyncio.run(main(Path(sys.argv[1])))

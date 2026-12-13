@@ -21,7 +21,10 @@ def fetch(source: str, dest_dir: Path) -> Path:
     if path.stat().st_size > MAX_BYTES:
         raise PipelineError("the file is larger than 2 GB")
     target = dest_dir / f"source{path.suffix.lower() or '.mp4'}"
-    shutil.copy2(path, target)
+    if path.resolve().parent == dest_dir.resolve():
+        path.replace(target)          # already in the job folder (bot upload): just rename
+    else:
+        shutil.copy2(path, target)
     return target
 
 

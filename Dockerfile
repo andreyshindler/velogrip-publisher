@@ -104,6 +104,7 @@ RUN userdel -r ubuntu 2>/dev/null || true \
 
 WORKDIR /app
 COPY pipeline ./pipeline
+COPY bot ./bot
 COPY assets ./assets
 COPY scripts ./scripts
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh

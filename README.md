@@ -20,6 +20,25 @@ docker compose run --rm reels doctor
 
 כדי שה-AI יערוך, צריך להריץ ב-VPS את `claude setup-token` ולהעתיק את הטוקן ל-`CLAUDE_CODE_OAUTH_TOKEN` בקובץ `.env`. בלי הטוקן אפשר להריץ עם `--editor auto`, שחותך אוטומטית בלי AI.
 
+## הבוט
+
+1. יוצרים בוט אצל [@BotFather](https://t.me/BotFather) ומעתיקים את הטוקן ל-`TELEGRAM_BOT_TOKEN`.
+2. את ה-user id המספרי שלך מקבלים מ-[@userinfobot](https://t.me/userinfobot) ושמים ב-`TELEGRAM_ALLOWED_USER_ID`. רק המשתמש הזה יכול להשתמש בבוט.
+3. מפעילים:
+
+</div>
+
+```bash
+docker compose up -d bot
+docker compose logs -f bot
+```
+
+<div dir="rtl">
+
+שולחים לבוט סרטון, ואפשר לכתוב הנחיה בכיתוב של הסרטון. הבוט מחזיר טיוטה עם כפתורים: ✅ פרסם (עם אישור), 🕒 תזמן, ✏️ ערוך כיתוב, 🔁 ערוך שוב, 🗑️ מחק. אחרי פרסום או מחיקה, תיקיית העבודה נמחקת. טיוטה שלא אושרה נמחקת אחרי 72 שעות.
+
+**קבצים מעל 20MB:** בוט רגיל לא יכול להוריד אותם מטלגרם. אפשר לשלוח לינק במקום, או להפעיל את שרת ה-Bot API המקומי. איך מפעילים אותו כתוב ב-`.env.example`, ואז מריצים `docker compose --profile bigfiles up -d`.
+
 ## יצירת ריל משורת הפקודה
 
 </div>

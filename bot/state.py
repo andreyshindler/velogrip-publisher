@@ -1,0 +1,54 @@
+"""What the bot knows about each job, saved as jobs/<id>/state.json so it survives restarts."""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
+
+QUEUED, WORKING, DRAFT, SCHEDULED, PUBLISHING, FAILED = "queued", "working", "draft", "scheduled", "publishing", "failed"
+
+
+@dataclass
+class JobState:
+    job_id: str
+    chat_id: int
+    status: str = QUEUED
+    instruction: str = ""
+    caption: str = ""                  # the Instagram caption the owner will publish (editable)
+    draft_message_id: int | None = None
+    scheduled_at: float | None = None  # unix time
+    revisions: int = 0
+    created: float = field(default_factory=time.time)
+    updated: float = field(default_factory=time.time)
+
+    def save(self, jobs_dir: Path) -> None:
+        self.updated = time.time()
+        path = jobs_dir / self.job_id / "state.json"
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(path)
+
+    @classmethod
+    def load(cls, jobs_dir: Path, job_id: str) -> "JobState | None":
+        if "/" in job_id or job_id.startswith("."):
+            return None
+        path = jobs_dir / job_id / "state.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in data.items() if k in known})
+
+
+def all_states(jobs_dir: Path) -> list[JobState]:
+    states = []
+    if jobs_dir.is_dir():
+        for entry in sorted(jobs_dir.iterdir()):
+            if entry.is_dir() and (entry / "state.json").exists():
+                st = JobState.load(jobs_dir, entry.name)
+                if st:
+                    states.append(st)
+    return states

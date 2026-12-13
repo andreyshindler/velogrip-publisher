@@ -13,6 +13,7 @@ case "${1:-}" in
   download-models) shift; set -- /app/scripts/download_models.sh "$@" ;;
   doctor)          shift; set -- /app/scripts/doctor.sh "$@" ;;
   reel)            shift; set -- python -m pipeline.run "$@" ;;
+  bot)             shift; set -- python -m bot "$@" ;;
 esac
 
 if [ "$(id -u)" = "0" ]; then

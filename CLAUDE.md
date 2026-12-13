@@ -26,8 +26,11 @@ Telegram bot on VPS srv1515969 that turns raw MTB clips into captioned Instagram
 - `Dockerfile` – Ubuntu 24.04: ffmpeg, yt-dlp (pip), whisper.cpp (built from source, `WHISPER_NATIVE=ON` = tuned for the building CPU), Node 22 + `hyperframes` + its pinned chrome-headless-shell, Claude Code CLI, GSAP + Heebo font vendored to `/opt/velogrip/vendor` (no CDN at render time). Runs as user `app` (uid 1000); `docker/entrypoint.sh` fixes volume ownership and drops privileges.
 - `docker-compose.yml` – service `reels`; volumes `./jobs`, `./models`, `./assets`. Subcommands: `doctor`, `download-models`, `reel <source> [options]`.
 - `pipeline/` – `run.py` (CLI + `prepare()`/`draft()` used by the bot), `download.py`, `media.py` (ffprobe/ffmpeg), `transcribe.py` (whisper.cpp JSON → words, hallucination filter), `editor.py` (Claude prompt + `--json-schema`), `plan.py` (EditPlan validation, time mapping, no-AI fallback), `compose.py` (HyperFrames HTML), `render.py`, `jobs.py` (job folders, `sweep_stale`).
+- `pipeline/publish.py` – Instagram resumable upload → wait for FINISHED → media_publish → permalink (`IG_GRAPH_URL` / `IG_RUPLOAD_URL` override the hosts for tests).
+- `bot/` – python-telegram-bot 22 (`python -m bot`, compose service `bot`). `app.py`: owner-only (`TELEGRAM_ALLOWED_USER_ID`), one asyncio worker runs the pipeline in a thread (one job at a time), status message edited per stage, draft video with buttons (publish → confirm, schedule, edit caption, re-edit, delete). Per-job state in `jobs/<id>/state.json` (`state.py`), so schedules survive restarts (`recover()` re-arms them, publishes missed ones, reports interrupted work). Hourly `sweep()` deletes drafts older than `DRAFT_TTL_HOURS`. `timeparse.py` parses "19:00", "מחר 19:00", "שישי 8:30", "14/12 19:00", "בעוד 2 שעות" (Asia/Jerusalem). Texts in `texts.py`.
+- Cloud Bot API limits: download 20 MB, upload 50 MB (bigger drafts get a 720p preview for Telegram; Instagram gets the full file). With the `bigfiles` compose profile (local `telegram-bot-api`, shared volume) the download limit is 2 GB.
 - `assets/brand.json` (colours, handle), optional `assets/logo.png`.
-- Tests: `python3 -m unittest discover -s tests` (no ffmpeg/whisper needed).
+- Tests: `python3 -m unittest discover -s tests -t .` (no ffmpeg/whisper needed; needs `requirements.txt`). End to end with fake Telegram + Instagram (`tests/fake_services.py`), inside the image: `docker compose run --rm -v ./tests:/app/tests reels python -m tests.e2e_bot /app/jobs/in/clip.mp4`.
 - Bot usage: `prepare(job, source)` once per video, then `draft(job, instruction=…, feedback=…)` for every (re-)edit; the previous `plan.json` is passed to the editor with the feedback. Delete the job with `job.cleanup()` after publish/cancel; `sweep_stale()` for abandoned drafts.
 
 ## Instagram / Meta setup (done)
@@ -59,6 +62,6 @@ Only the owner's Telegram user ID may use the bot.
 2. [x] Toolchain as a Docker image (tested: build, doctor, model download, English transcription with word timings, render).
 3. [x] Pipeline: download → transcribe → plan → cut → compose → render (tested end to end with `REEL_EDITOR=auto` and a mocked Claude reply).
 4. [ ] On the VPS: `docker compose build`, `download-models`, `claude setup-token` → `.env`, then a real Hebrew clip with the Claude editor. Not yet verified: Hebrew transcription quality on real speech, the real Claude editor call, render time on the VPS CPU.
-5. [ ] Telegram bot: auth by user ID, job queue (one at a time), local Bot API server for >20 MB uploads, cleanup.
-6. [ ] Approval buttons + publish (move `ig_reel_test.py` logic into `pipeline/publish.py`) + scheduling.
-7. [ ] Run as a compose service with `restart: unless-stopped`.
+5. [x] Telegram bot: owner-only, queue, approval buttons, publish, scheduling, cleanup, compose service with `restart: unless-stopped` (tested end to end against fakes).
+6. [ ] On the VPS: bot token + user id in `.env`, `docker compose up -d bot`, first real reel. Not yet verified: real Telegram, real Instagram publish (run `ig_reel_test.py` first), the `bigfiles` local Bot API server.
+7. [ ] Ideas: music from an audio message, keep published MP4s for N days, quota check before publishing.

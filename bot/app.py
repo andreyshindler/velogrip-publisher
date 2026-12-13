@@ -1,0 +1,529 @@
+"""The Telegram bot.
+
+Flow: video (or link) + instruction → queue (one job at a time) → pipeline.prepare + draft → draft video with
+buttons → ✅ publish / 🕒 schedule / ✏️ caption / 🔁 re-edit / 🗑️ delete. The job folder is deleted after
+publishing or deleting, and unapproved drafts are swept after DRAFT_TTL_HOURS.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyParameters, Update
+from telegram.error import BadRequest, TelegramError
+from telegram.ext import (Application, ApplicationBuilder, ApplicationHandlerStop, CallbackQueryHandler,
+                          CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters)
+
+from pipeline import config as pipeline_config
+from pipeline import media
+from pipeline import run as pipeline
+from pipeline.jobs import Job
+from pipeline.publish import IGConfig, PublishError, publish_reel
+
+from . import texts
+from .config import BotSettings, load
+from .state import DRAFT, FAILED, PUBLISHING, QUEUED, SCHEDULED, WORKING, JobState, all_states
+from .timeparse import ScheduleError, describe, parse_when
+
+log = logging.getLogger("bot")
+
+URL = re.compile(r"https?://\S+")
+JOB_ID = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{6}$")
+TELEGRAM_VIDEO_LIMIT = 49_000_000   # the cloud Bot API refuses uploads over 50 MB
+CAPTION_LIMIT = 1024
+
+
+@dataclass
+class Task:
+    job_id: str
+    chat_id: int
+    kind: str                 # "new" | "revise"
+    source: str = ""
+    feedback: str = ""
+    status_message_id: int | None = None
+
+
+# ------------------------------------------------------------------------------- helpers
+def _bs(ctx_or_app) -> BotSettings:
+    return ctx_or_app.bot_data["settings"]
+
+
+def _ps(ctx_or_app) -> pipeline_config.Settings:
+    return ctx_or_app.bot_data["pipeline"]
+
+
+def _jobs_dir(ctx_or_app) -> Path:
+    return _ps(ctx_or_app).jobs_dir
+
+
+def draft_keyboard(job_id: str, scheduled: bool = False) -> InlineKeyboardMarkup:
+    first = ([InlineKeyboardButton(texts.BTN_PUBLISH, callback_data=f"pub:{job_id}"),
+              InlineKeyboardButton(texts.BTN_UNSCHEDULE, callback_data=f"unsch:{job_id}")] if scheduled else
+             [InlineKeyboardButton(texts.BTN_PUBLISH, callback_data=f"pub:{job_id}"),
+              InlineKeyboardButton(texts.BTN_SCHEDULE, callback_data=f"sch:{job_id}")])
+    return InlineKeyboardMarkup([
+        first,
+        [InlineKeyboardButton(texts.BTN_CAPTION, callback_data=f"cap:{job_id}"),
+         InlineKeyboardButton(texts.BTN_REEDIT, callback_data=f"re:{job_id}")],
+        [InlineKeyboardButton(texts.BTN_DELETE, callback_data=f"del:{job_id}")],
+    ])
+
+
+def confirm_keyboard(job_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton(texts.BTN_YES, callback_data=f"yes:{job_id}"),
+                                  InlineKeyboardButton(texts.BTN_NO, callback_data=f"no:{job_id}")]])
+
+
+def reply_to(message_id: int | None) -> ReplyParameters | None:
+    """Thread a message under the draft, and still send it if the draft message was deleted."""
+    return ReplyParameters(message_id, allow_sending_without_reply=True) if message_id else None
+
+
+def clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def draft_text(state: JobState, result: dict) -> str:
+    rev = f" {state.revisions + 1}" if state.revisions else ""
+    head = texts.DRAFT.format(rev=rev, duration=result.get("duration", 0),
+                              summary=result.get("summary") or "", caption="")
+    return head + clip(state.caption or "(ריק)", CAPTION_LIMIT - len(head))
+
+
+async def set_status(bot, chat_id: int, message_id: int | None, text: str) -> None:
+    if message_id is None:
+        return
+    try:
+        await bot.edit_message_text(text, chat_id=chat_id, message_id=message_id)
+    except BadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            log.debug("status edit failed: %s", exc)
+    except TelegramError as exc:
+        log.debug("status edit failed: %s", exc)
+
+
+async def remove_buttons(bot, chat_id: int, message_id: int | None) -> None:
+    if message_id is None:
+        return
+    try:
+        await bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=None)
+    except TelegramError:
+        pass
+
+
+def _progress(app: Application, chat_id: int, message_id: int | None):
+    """A callback the pipeline thread can call; it edits the status message on the bot's event loop."""
+    loop = asyncio.get_running_loop()
+
+    def report(stage: str) -> None:
+        text = texts.STAGES.get(stage)
+        if text:
+            asyncio.run_coroutine_threadsafe(set_status(app.bot, chat_id, message_id, text), loop)
+    return report
+
+
+async def enqueue(app: Application, task: Task, reply_to: Message) -> None:
+    queue: asyncio.Queue = app.bot_data["queue"]
+    ahead = queue.qsize() + (1 if app.bot_data.get("busy") else 0)
+    text = texts.QUEUED.format(pos=ahead + 1) if ahead else texts.QUEUED_FIRST
+    status = await reply_to.reply_text(text)
+    task.status_message_id = status.message_id
+    await queue.put(task)
+
+
+def _telegram_copy(draft: Path) -> Path:
+    """The cloud Bot API takes at most 50 MB: send a lighter preview; Instagram still gets the full file."""
+    if draft.stat().st_size <= TELEGRAM_VIDEO_LIMIT:
+        return draft
+    preview = draft.with_name("preview.mp4")
+    media.run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", draft, "-vf", "scale=720:1280",
+               "-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-c:a", "aac", "-b:a", "128k",
+               "-movflags", "+faststart", preview])
+    return preview
+
+
+async def send_draft(app: Application, state: JobState, result: dict) -> None:
+    job = Job.open(_jobs_dir(app), state.job_id)
+    path = job.file("draft.mp4")
+    if not _bs(app).local_mode:
+        path = await asyncio.to_thread(_telegram_copy, path)
+    with path.open("rb") as fh:
+        msg = await app.bot.send_video(
+            state.chat_id, video=fh, caption=draft_text(state, result), supports_streaming=True,
+            width=result.get("width"), height=result.get("height"), duration=int(result.get("duration") or 0),
+            reply_markup=draft_keyboard(state.job_id), read_timeout=300, write_timeout=600)
+    old = state.draft_message_id
+    state.draft_message_id = msg.message_id
+    state.save(_jobs_dir(app))
+    await remove_buttons(app.bot, state.chat_id, old)   # only the newest draft has live buttons
+
+
+# ------------------------------------------------------------------------------- worker
+async def worker(app: Application) -> None:
+    queue: asyncio.Queue = app.bot_data["queue"]
+    while True:
+        task: Task = await queue.get()
+        app.bot_data["busy"] = task
+        try:
+            await run_task(app, task)
+        except Exception:  # never let one job kill the worker
+            log.exception("task %s failed", task.job_id)
+        finally:
+            app.bot_data["busy"] = None
+            queue.task_done()
+
+
+async def run_task(app: Application, task: Task) -> None:
+    jobs_dir = _jobs_dir(app)
+    state = JobState.load(jobs_dir, task.job_id)
+    if state is None:          # deleted while waiting in the queue
+        return
+    job = Job.open(jobs_dir, task.job_id)
+    state.status = WORKING
+    state.save(jobs_dir)
+    progress = _progress(app, task.chat_id, task.status_message_id)
+    ps = _ps(app)
+    try:
+        if task.kind == "new":
+            await asyncio.to_thread(pipeline.prepare, job, task.source, ps, progress=progress)
+            result = await asyncio.to_thread(pipeline.draft, job, ps, instruction=state.instruction,
+                                             progress=progress)
+        else:
+            result = await asyncio.to_thread(pipeline.draft, job, ps, instruction=state.instruction,
+                                             feedback=task.feedback, progress=progress)
+    except Exception as exc:
+        log.exception("pipeline failed for %s", task.job_id)
+        error = clip(str(exc), 800)
+        if task.kind == "new":
+            job.cleanup()
+            await set_status(app.bot, task.chat_id, task.status_message_id, texts.PIPELINE_FAILED.format(error=error))
+        else:
+            state.status = DRAFT
+            state.save(jobs_dir)
+            await set_status(app.bot, task.chat_id, task.status_message_id, texts.REVISE_FAILED.format(error=error))
+        return
+
+    if JobState.load(jobs_dir, task.job_id) is None:   # deleted while rendering
+        return
+    if task.kind == "revise":
+        state.revisions += 1
+    state.caption = result.get("caption", "")
+    state.status = DRAFT
+    state.save(jobs_dir)
+    await send_draft(app, state, result)
+    try:
+        await app.bot.delete_message(task.chat_id, task.status_message_id)
+    except TelegramError:
+        pass
+
+
+# ------------------------------------------------------------------------------- publishing
+async def do_publish(app: Application, job_id: str, *, note: str = "") -> None:
+    jobs_dir = _jobs_dir(app)
+    state = JobState.load(jobs_dir, job_id)
+    if state is None:
+        return
+    cancel_schedule(app, job_id)
+    state.status = PUBLISHING
+    state.scheduled_at = None
+    state.save(jobs_dir)
+    job = Job.open(jobs_dir, job_id)
+    status = await app.bot.send_message(state.chat_id, (note + "\n" if note else "") + texts.STAGES["container"],
+                                        reply_parameters=reply_to(state.draft_message_id))
+    progress = _progress(app, state.chat_id, status.message_id)
+    try:
+        cfg = IGConfig.from_env()
+        res = await asyncio.to_thread(publish_reel, cfg, job.file("draft.mp4"), state.caption, progress=progress)
+    except Exception as exc:
+        log.exception("publish failed for %s", job_id)
+        state.status = DRAFT
+        state.save(jobs_dir)
+        await set_status(app.bot, state.chat_id, status.message_id,
+                         texts.PUBLISH_FAILED.format(error=clip(str(exc), 800)))
+        await remove_buttons(app.bot, state.chat_id, state.draft_message_id)
+        await app.bot.send_message(state.chat_id, "👇", reply_markup=draft_keyboard(job_id))
+        return
+    job.cleanup()   # published: nothing to keep
+    await set_status(app.bot, state.chat_id, status.message_id,
+                     texts.PUBLISHED.format(link=res.get("permalink") or "(הלינק לא זמין עדיין)"))
+    await remove_buttons(app.bot, state.chat_id, state.draft_message_id)
+
+
+def cancel_schedule(app: Application, job_id: str) -> None:
+    if app.job_queue:
+        for j in app.job_queue.get_jobs_by_name(f"publish:{job_id}"):
+            j.schedule_removal()
+
+
+async def _scheduled_publish(context: ContextTypes.DEFAULT_TYPE) -> None:
+    await do_publish(context.application, context.job.data)
+
+
+def schedule(app: Application, job_id: str, when: datetime) -> None:
+    cancel_schedule(app, job_id)
+    app.job_queue.run_once(_scheduled_publish, when=when, data=job_id, name=f"publish:{job_id}")
+
+
+# ------------------------------------------------------------------------------- handlers
+async def only_owner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if user is None or user.id not in _bs(context).allowed_users:
+        log.warning("ignored update from user %s", user.id if user else "?")
+        raise ApplicationHandlerStop
+
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.effective_message.reply_text(texts.HELP)
+
+
+async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    gone = context.bot_data["awaiting"].pop(update.effective_chat.id, None)
+    await update.effective_message.reply_text(texts.CANCELLED if gone else texts.NOTHING_TO_CANCEL)
+
+
+async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    tz = _bs(context).timezone
+    lines = []
+    busy: Task | None = context.bot_data.get("busy")
+    if busy:
+        lines.append(f"⚙️ עובד עכשיו על {busy.job_id}")
+    queued = context.bot_data["queue"].qsize()
+    if queued:
+        lines.append(f"⏳ בתור: {queued}")
+    for st in all_states(_jobs_dir(context)):
+        if st.status == SCHEDULED and st.scheduled_at:
+            lines.append(f"🕒 {st.job_id}: {describe(datetime.fromtimestamp(st.scheduled_at, tz), tz)}")
+        elif st.status == DRAFT:
+            lines.append(f"🎬 {st.job_id}: טיוטה מחכה לאישור")
+    await update.effective_message.reply_text("\n".join(lines) or texts.STATUS_EMPTY)
+
+
+async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
+    video = msg.video or msg.document
+    limit = _bs(context).max_download_mb
+    if (video.file_size or 0) > limit * 1_000_000:
+        await msg.reply_text(texts.TOO_BIG.format(limit=limit))
+        return
+    job = Job.create(_jobs_dir(context))
+    state = JobState(job.id, msg.chat_id, instruction=(msg.caption or "").strip())
+    state.save(_jobs_dir(context))
+    ext = Path(getattr(video, "file_name", None) or "clip.mp4").suffix.lower() or ".mp4"
+    try:
+        tg_file = await context.bot.get_file(video.file_id, read_timeout=300)
+        await tg_file.download_to_drive(job.file(f"upload{ext}"), read_timeout=600)
+    except TelegramError as exc:
+        job.cleanup()
+        if "too big" in str(exc).lower():
+            await msg.reply_text(texts.TOO_BIG.format(limit=limit))
+        else:
+            await msg.reply_text(texts.DOWNLOAD_FAILED.format(error=exc))
+        return
+    await enqueue(context.application, Task(job.id, msg.chat_id, "new", source=str(job.file(f"upload{ext}"))), msg)
+
+
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
+    text = (msg.text or "").strip()
+    jobs_dir = _jobs_dir(context)
+    pending = context.bot_data["awaiting"].pop(msg.chat_id, None)
+    if pending:
+        kind, job_id = pending
+        state = JobState.load(jobs_dir, job_id)
+        if state is None:
+            await msg.reply_text(texts.GONE)
+            return
+        if kind == "caption":
+            state.caption = text
+            state.save(jobs_dir)
+            await msg.reply_text(texts.CAPTION_SAVED.format(caption=clip(text, 3500)),
+                                 reply_markup=draft_keyboard(job_id, state.status == SCHEDULED))
+        elif kind == "feedback":
+            cancel_schedule(context.application, job_id)
+            state.status, state.scheduled_at = QUEUED, None
+            state.save(jobs_dir)
+            await enqueue(context.application, Task(job_id, msg.chat_id, "revise", feedback=text), msg)
+        elif kind == "schedule":
+            tz = _bs(context).timezone
+            try:
+                when = parse_when(text, datetime.now(tz), tz)
+            except ScheduleError as exc:
+                context.bot_data["awaiting"][msg.chat_id] = pending   # ask again
+                await msg.reply_text(f"🤔 {exc}")
+                return
+            state.status, state.scheduled_at = SCHEDULED, when.timestamp()
+            state.save(jobs_dir)
+            schedule(context.application, job_id, when)
+            await msg.reply_text(texts.SCHEDULED.format(when=describe(when, tz)),
+                                 reply_markup=draft_keyboard(job_id, scheduled=True))
+        return
+
+    link = URL.search(text)
+    if not link:
+        await msg.reply_text(texts.NOT_VIDEO)
+        return
+    job = Job.create(jobs_dir)
+    instruction = (text[:link.start()] + text[link.end():]).strip()
+    JobState(job.id, msg.chat_id, instruction=instruction).save(jobs_dir)
+    await enqueue(context.application, Task(job.id, msg.chat_id, "new", source=link.group(0)), msg)
+
+
+async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    action, _, job_id = (query.data or "").partition(":")
+    jobs_dir = _jobs_dir(context)
+    state = JobState.load(jobs_dir, job_id)
+    if state is None:
+        await query.answer(texts.GONE, show_alert=True)
+        await remove_buttons(context.bot, query.message.chat_id, query.message.message_id)
+        return
+    if state.status in (QUEUED, WORKING, PUBLISHING) and action not in ("no",):
+        await query.answer(texts.BUSY, show_alert=True)
+        return
+    await query.answer()
+    chat_id = query.message.chat_id
+    awaiting = context.bot_data["awaiting"]
+
+    if action == "pub":
+        await query.message.reply_text(texts.CONFIRM.format(caption=clip(state.caption, 3500)),
+                                       reply_markup=confirm_keyboard(job_id))
+    elif action == "yes":
+        await query.message.delete()
+        context.application.create_task(do_publish(context.application, job_id))
+    elif action == "no":
+        await query.message.delete()
+    elif action == "cap":
+        awaiting[chat_id] = ("caption", job_id)
+        await query.message.reply_text(texts.ASK_CAPTION)
+        await context.bot.send_message(chat_id, state.caption or "(ריק)")
+    elif action == "re":
+        awaiting[chat_id] = ("feedback", job_id)
+        await query.message.reply_text(texts.ASK_FEEDBACK)
+    elif action == "sch":
+        awaiting[chat_id] = ("schedule", job_id)
+        await query.message.reply_text(texts.ASK_SCHEDULE)
+    elif action == "unsch":
+        cancel_schedule(context.application, job_id)
+        state.status, state.scheduled_at = DRAFT, None
+        state.save(jobs_dir)
+        await query.message.reply_text(texts.UNSCHEDULED, reply_markup=draft_keyboard(job_id))
+    elif action == "del":
+        cancel_schedule(context.application, job_id)
+        awaiting.pop(chat_id, None)
+        Job.open(jobs_dir, job_id).cleanup()
+        await remove_buttons(context.bot, chat_id, query.message.message_id)
+        await remove_buttons(context.bot, chat_id, state.draft_message_id)
+        await query.message.reply_text(texts.DELETED)
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    log.error("handler error", exc_info=context.error)
+
+
+# ------------------------------------------------------------------------------- housekeeping
+async def sweep(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Delete drafts nobody approved, and leftover job folders (crashed runs, CLI --keep)."""
+    app = context.application
+    jobs_dir = _jobs_dir(app)
+    ttl = _bs(app).draft_ttl_hours * 3600
+    now = time.time()
+    if not jobs_dir.is_dir():
+        return
+    for entry in jobs_dir.iterdir():
+        if not (entry.is_dir() and JOB_ID.match(entry.name)):
+            continue                      # leave jobs/in and jobs/out alone
+        st = JobState.load(jobs_dir, entry.name)
+        if st is None:
+            if now - entry.stat().st_mtime > ttl:
+                Job(entry).cleanup()
+        elif st.status in (DRAFT, FAILED) and now - st.updated > ttl:
+            await remove_buttons(app.bot, st.chat_id, st.draft_message_id)
+            Job(entry).cleanup()
+            log.info("swept stale draft %s", st.job_id)
+
+
+async def recover(app: Application) -> None:
+    """After a restart: re-arm schedules, publish missed ones, and tell the owner about interrupted work."""
+    jobs_dir = _jobs_dir(app)
+    tz = _bs(app).timezone
+    for st in all_states(jobs_dir):
+        job = Job.open(jobs_dir, st.job_id)
+        try:
+            if st.status == SCHEDULED and st.scheduled_at:
+                when = datetime.fromtimestamp(st.scheduled_at, tz)
+                if st.scheduled_at <= time.time():
+                    app.create_task(do_publish(app, st.job_id,
+                                               note=texts.SCHEDULE_MISSED.format(when=describe(when, tz))))
+                else:
+                    schedule(app, st.job_id, when)
+            elif st.status in (QUEUED, WORKING):
+                if job.file("draft.mp4").exists():   # an interrupted re-edit: the old draft is still good
+                    st.status = DRAFT
+                    st.save(jobs_dir)
+                    await app.bot.send_message(st.chat_id, texts.RESTARTED_DRAFT,
+                                               reply_parameters=reply_to(st.draft_message_id),
+                                               reply_markup=draft_keyboard(st.job_id))
+                else:
+                    job.cleanup()
+                    await app.bot.send_message(st.chat_id, texts.RESTARTED_LOST)
+            elif st.status == PUBLISHING:
+                st.status = DRAFT
+                st.save(jobs_dir)
+                await app.bot.send_message(st.chat_id, texts.RESTARTED_PUBLISHING,
+                                           reply_parameters=reply_to(st.draft_message_id),
+                                           reply_markup=draft_keyboard(st.job_id))
+        except TelegramError as exc:
+            log.warning("recover %s: %s", st.job_id, exc)
+
+
+async def post_init(app: Application) -> None:
+    app.bot_data.update(queue=asyncio.Queue(), busy=None, awaiting={})
+    await app.bot.set_my_commands([("help", "איך זה עובד"), ("status", "מה בעבודה ומה מתוזמן"),
+                                   ("cancel", "ביטול הפעולה שמחכה לתשובה")])
+    await recover(app)
+    # a plain asyncio task: Application.stop() would wait forever for an app.create_task() loop
+    app.bot_data["worker"] = asyncio.get_running_loop().create_task(worker(app))
+    app.job_queue.run_repeating(sweep, interval=3600, first=60, name="sweep")
+    log.info("bot ready (local Bot API: %s)", _bs(app).local_mode)
+
+
+async def post_stop(app: Application) -> None:
+    task = app.bot_data.get("worker")
+    if task:
+        task.cancel()
+
+
+def build_app(settings: BotSettings, ps: pipeline_config.Settings) -> Application:
+    builder = (ApplicationBuilder().token(settings.token).post_init(post_init).post_stop(post_stop)
+               .connect_timeout(30).read_timeout(60).write_timeout(600).media_write_timeout(600)
+               .get_updates_read_timeout(60))
+    if settings.api_url:
+        builder = builder.base_url(f"{settings.api_url}/bot").base_file_url(f"{settings.api_url}/file/bot")
+    if settings.local_mode:
+        builder = builder.local_mode(True)
+    app = builder.build()
+    app.bot_data.update(settings=settings, pipeline=ps)
+    app.add_handler(TypeHandler(Update, only_owner), group=-1)
+    app.add_handler(CommandHandler(["start", "help"], cmd_help))
+    app.add_handler(CommandHandler("cancel", cmd_cancel))
+    app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, on_video))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_handler(CallbackQueryHandler(on_button))
+    app.add_error_handler(on_error)
+    return app
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    settings = load()
+    ps = pipeline_config.load()
+    ps.jobs_dir.mkdir(parents=True, exist_ok=True)
+    build_app(settings, ps).run_polling(allowed_updates=["message", "callback_query"], drop_pending_updates=False)

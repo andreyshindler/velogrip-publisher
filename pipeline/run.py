@@ -19,6 +19,7 @@ import sys
 import time
 from dataclasses import asdict
 from pathlib import Path
+from typing import Callable
 
 from . import compose, config, download, editor, media, render, transcribe
 from . import plan as plan_mod
@@ -28,11 +29,18 @@ from .plan import EditPlan
 
 log = logging.getLogger("pipeline")
 
+Progress = Callable[[str], None]  # receives a stage name: download, transcribe, frames, plan, cut, render
+
+
+def _noop(_stage: str) -> None:
+    pass
+
 
 def prepare(job: Job, source: str, settings: config.Settings, *, language: str | None = None,
-            transcript: Path | None = None) -> dict:
+            transcript: Path | None = None, progress: Progress = _noop) -> dict:
     """Download/copy the footage, probe it, transcribe it, make the frame grid. Saved in the job folder."""
     t0 = time.monotonic()
+    progress("download")
     src = download.fetch(source, job.path)
     info = media.probe(src)
     if info.duration > 15 * 60:
@@ -41,6 +49,7 @@ def prepare(job: Job, source: str, settings: config.Settings, *, language: str |
     if transcript is not None:                       # tests / re-runs: reuse a transcript
         words = transcribe.load(transcript)
     elif info.has_audio:
+        progress("transcribe")
         media.extract_audio(src, job.file("audio.wav"))
         words = transcribe.transcribe(job.file("audio.wav"), settings, language)
         job.file("audio.wav").unlink(missing_ok=True)
@@ -48,6 +57,7 @@ def prepare(job: Job, source: str, settings: config.Settings, *, language: str |
         words = []
     transcribe.save(words, job.file("transcript.json"))
 
+    progress("frames")
     interval = media.contact_sheet(src, job.file("contact.jpg"), info.duration)
     meta = {"source": src.name, "info": info.to_dict(), "contact_interval": interval,
             "words": len(words), "prepare_seconds": round(time.monotonic() - t0, 1)}
@@ -62,7 +72,8 @@ def _info(meta: dict) -> MediaInfo:
 
 
 def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedback: str = "",
-          music: Path | None = None, max_seconds: float | None = None, plan_override: dict | None = None) -> dict:
+          music: Path | None = None, max_seconds: float | None = None, plan_override: dict | None = None,
+          progress: Progress = _noop) -> dict:
     """Plan (or re-plan) the edit and render draft.mp4. Returns a summary for the bot / CLI."""
     t0 = time.monotonic()
     meta = job.read_json("meta.json")
@@ -74,6 +85,7 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
         previous = plan_mod.from_dict(job.read_json("plan.json"), source_duration=info.duration,
                                       max_seconds=max_seconds)
 
+    progress("plan")
     if plan_override is not None:
         plan = plan_mod.from_dict(plan_override, source_duration=info.duration, max_seconds=max_seconds)
     else:
@@ -83,6 +95,7 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
     job.write_json("plan.json", plan.to_dict())
     t_plan = time.monotonic()
 
+    progress("cut")
     src = job.file(meta["source"])
     duration = media.cut_and_frame(src, job.file("edit.mp4"), [(s.start, s.end) for s in plan.segments],
                                    has_audio=info.has_audio, framing=plan.framing, focus=plan.crop_focus)
@@ -94,6 +107,7 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
     if errors:
         log.warning("lint reported %d error(s); rendering anyway", len(errors))
     t_render = time.monotonic()
+    progress("render")
     render.render(project, job.file("rendered.mp4"), settings)
     final = media.finalize(job.file("rendered.mp4"), job.file("draft.mp4"))
     job.file("rendered.mp4").unlink(missing_ok=True)
@@ -102,6 +116,8 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
         "job": job.id,
         "draft": str(job.file("draft.mp4")),
         "duration": round(final.duration, 2),
+        "width": final.width,
+        "height": final.height,
         "size_mb": round(job.file("draft.mp4").stat().st_size / 1e6, 1),
         "caption": plan.full_caption(),
         "summary": plan.summary,

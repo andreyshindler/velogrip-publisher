@@ -1,24 +1,56 @@
-# docker compose build                      # first time and after code changes (~10 min the first time)
-# docker compose run --rm reels download-models
+# docker compose build                          # first time and after code changes (~10 min the first time)
+# docker compose run --rm reels download-models # whisper models into ./models (once)
 # docker compose run --rm reels doctor
-# docker compose run --rm reels reel /app/jobs/in/clip.mp4 --prompt "ריל של 20 שניות"
+# docker compose up -d bot                      # the Telegram bot, restarts on its own
+# docker compose logs -f bot
+#
+# Files over 20 MB from Telegram need the local Bot API server:
+#   set TELEGRAM_API_ID / TELEGRAM_API_HASH / TELEGRAM_API_URL in .env (see .env.example), then
+#   docker compose --profile bigfiles up -d
+
+x-reels: &reels
+  build:
+    context: .
+    args:
+      WHISPER_NATIVE: "ON"     # OFF if you build the image on another machine than the VPS
+  image: velogrip-publisher:latest
+  env_file: .env
+  environment:
+    JOBS_DIR: /app/jobs
+    MODELS_DIR: /models
+  volumes:
+    - ./jobs:/app/jobs           # job folders + jobs/in (drop clips here) + jobs/out (CLI results)
+    - ./models:/models           # whisper models (~550 MB), downloaded once
+    - ./assets:/app/assets:ro    # brand.json, logo.png (edit without rebuilding)
+    - tg-bot-api:/var/lib/telegram-bot-api   # files the local Bot API server downloaded (bigfiles)
+  shm_size: 1gb                  # headless Chrome needs more than Docker's 64 MB default
+  # Leave headroom for the other services on the VPS:
+  # cpus: "3"
+  # mem_limit: 6g
+
 services:
+  # One-off commands: docker compose run --rm reels <doctor|download-models|reel ...>
   reels:
-    build:
-      context: .
-      args:
-        WHISPER_NATIVE: "ON"     # OFF if you build the image on another machine than the VPS
-    image: velogrip-publisher:latest
-    env_file: .env
+    <<: *reels
+    profiles: ["cli"]
+
+  bot:
+    <<: *reels
+    command: ["bot"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  # Optional: Telegram's own Bot API server, run locally → uploads up to 2 GB instead of 20 MB.
+  telegram-bot-api:
+    image: aiogram/telegram-bot-api:latest
+    profiles: ["bigfiles"]
+    restart: unless-stopped
     environment:
-      JOBS_DIR: /app/jobs
-      MODELS_DIR: /models
+      TELEGRAM_API_ID: ${TELEGRAM_API_ID:-}
+      TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:-}
+      TELEGRAM_LOCAL: "1"
     volumes:
-      - ./jobs:/app/jobs          # job folders + jobs/in (drop clips here) + jobs/out (finished reels)
-      - ./models:/models          # whisper models (~600 MB), downloaded once
-      - ./assets:/app/assets:ro   # brand.json, logo.png (edit without rebuilding)
-    init: false                   # tini is already the entrypoint
-    shm_size: 1gb                 # headless Chrome needs more than Docker's 64 MB default
-    # Leave headroom for the other services on the VPS:
-    # cpus: "3"
-    # mem_limit: 6g
+      - tg-bot-api:/var/lib/telegram-bot-api
+
+volumes:
+  tg-bot-api:
