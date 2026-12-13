@@ -7,6 +7,7 @@ import logging
 import os
 import subprocess
 from pathlib import Path
+from typing import Callable
 
 from .config import Settings
 from .media import PipelineError, run
@@ -38,12 +39,26 @@ def lint(project: Path, settings: Settings) -> list[dict]:
     return [f for f in findings if f.get("severity") == "error"]
 
 
-def render(project: Path, out: Path, settings: Settings) -> Path:
+def render(project: Path, out: Path, settings: Settings, progress: Callable[[float], None] | None = None) -> Path:
     cmd = [settings.hyperframes_bin, "render", project, "-o", out, "-q", settings.render_quality,
-           "--fps", "30", "--no-browser-gpu", "--quiet"]
+           "--fps", "30", "--no-browser-gpu"]   # not --quiet: it also hides the @hf-progress lines
     if settings.render_workers != "auto":
         cmd += ["-w", settings.render_workers]
-    run(cmd, cwd=project, timeout=60 * 60, env=_env())
+    run(cmd, cwd=project, timeout=60 * 60, env=_env(), on_line=lambda line: _render_line(line, progress))
     if not out.exists() or out.stat().st_size == 0:
         raise PipelineError("hyperframes render produced no file")
     return out
+
+
+def _render_line(line: str, progress: Callable[[float], None] | None) -> bool:
+    """`@hf-progress {"pct": 42, ...}` lines carry the progress; the drawn bar lines are noise."""
+    text = line.strip()
+    if text.startswith("@hf-progress"):
+        try:
+            pct = float(json.loads(text[len("@hf-progress"):]).get("pct", 0))
+        except (ValueError, AttributeError):
+            return True
+        if progress is not None:
+            progress(max(0.0, min(1.0, pct / 100)))
+        return True
+    return text.startswith(("█", "░"))

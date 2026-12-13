@@ -28,6 +28,7 @@ from pipeline.jobs import Job
 from pipeline.publish import IGConfig, PublishError, publish_reel
 
 from . import deploy, texts
+from .progress import NEW, REVISE, Tracker, clock
 from .config import BotSettings, load
 from .state import DRAFT, FAILED, PUBLISHING, QUEUED, SCHEDULED, WORKING, JobState, all_states
 from .timeparse import ScheduleError, describe, parse_when
@@ -92,7 +93,8 @@ def clip(text: str, limit: int) -> str:
 
 def draft_text(state: JobState, result: dict) -> str:
     rev = f" {state.revisions + 1}" if state.revisions else ""
-    head = texts.DRAFT.format(rev=rev, duration=result.get("duration", 0),
+    made = texts.MADE_IN.format(elapsed=result["made_in"]) if result.get("made_in") else ""
+    head = texts.DRAFT.format(rev=rev, duration=result.get("duration", 0), made=made,
                               summary=result.get("summary") or "", caption="")
     return head + clip(state.caption or "(ריק)", CAPTION_LIMIT - len(head))
 
@@ -127,6 +129,31 @@ def _progress(app: Application, chat_id: int, message_id: int | None):
         if text:
             asyncio.run_coroutine_threadsafe(set_status(app.bot, chat_id, message_id, text), loop)
     return report
+
+
+PROGRESS_EVERY = 5.0   # seconds between redraws of the progress message (Telegram limits edits)
+
+
+def _tracked(app: Application, chat_id: int, message_id: int | None, stages: tuple[str, ...]):
+    """A Tracker plus the callback the pipeline thread calls; a new step is drawn at once."""
+    tracker = Tracker(stages)
+    loop = asyncio.get_running_loop()
+
+    def report(stage: str, fraction: float | None = None) -> None:
+        if tracker.update(stage, fraction):
+            asyncio.run_coroutine_threadsafe(set_status(app.bot, chat_id, message_id, tracker.text()), loop)
+    return tracker, report
+
+
+async def _redraw(app: Application, chat_id: int, message_id: int | None, tracker: Tracker) -> None:
+    """Keeps the percentage and the clock moving while a step runs."""
+    last = None
+    while True:
+        await asyncio.sleep(PROGRESS_EVERY)
+        text = tracker.text()
+        if text != last:
+            await set_status(app.bot, chat_id, message_id, text)
+            last = text
 
 
 async def enqueue(app: Application, task: Task, reply_to: Message) -> None:
@@ -188,16 +215,21 @@ async def run_task(app: Application, task: Task) -> None:
     job = Job.open(jobs_dir, task.job_id)
     state.status = WORKING
     state.save(jobs_dir)
-    progress = _progress(app, task.chat_id, task.status_message_id)
+    tracker, progress = _tracked(app, task.chat_id, task.status_message_id,
+                                 NEW if task.kind == "new" else REVISE)
+    redraw = asyncio.create_task(_redraw(app, task.chat_id, task.status_message_id, tracker))
     ps = _ps(app)
     try:
-        if task.kind == "new":
-            await asyncio.to_thread(pipeline.prepare, job, task.source, ps, progress=progress)
-            result = await asyncio.to_thread(pipeline.draft, job, ps, instruction=state.instruction,
-                                             progress=progress)
-        else:
-            result = await asyncio.to_thread(pipeline.draft, job, ps, instruction=state.instruction,
-                                             feedback=task.feedback, progress=progress)
+        try:
+            if task.kind == "new":
+                await asyncio.to_thread(pipeline.prepare, job, task.source, ps, progress=progress)
+                result = await asyncio.to_thread(pipeline.draft, job, ps, instruction=state.instruction,
+                                                 progress=progress)
+            else:
+                result = await asyncio.to_thread(pipeline.draft, job, ps, instruction=state.instruction,
+                                                 feedback=task.feedback, progress=progress)
+        finally:
+            redraw.cancel()
     except Exception as exc:
         log.exception("pipeline failed for %s", task.job_id)
         error = clip(str(exc), 800)
@@ -217,6 +249,7 @@ async def run_task(app: Application, task: Task) -> None:
     state.caption = result.get("caption", "")
     state.status = DRAFT
     state.save(jobs_dir)
+    result["made_in"] = clock(time.monotonic() - tracker.started)
     await send_draft(app, state, result)
     try:
         await app.bot.delete_message(task.chat_id, task.status_message_id)

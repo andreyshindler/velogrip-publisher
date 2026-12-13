@@ -40,8 +40,9 @@ def scenario(fake: FakeServices, clip: Path, jobs_dir: Path) -> None:
     assert files.get("video", 0) > 10_000, files
     assert "טיוטה" in draft1["caption"], draft1["caption"]
     stages = " ".join(fake.bot_texts(mark))
-    for stage in ("מוריד", "מרנדר"):
+    for stage in ("מוריד", "מרנדר", "מתוך 6", "▰"):
         assert stage in stages, stages
+    assert "הוכנה ב-" in draft1["caption"], draft1["caption"]
     btn = buttons(draft1)
     job_id = btn["pub"].split(":")[1]
     assert (jobs_dir / job_id / "draft.mp4").exists()

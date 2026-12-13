@@ -29,11 +29,17 @@ from .plan import EditPlan
 
 log = logging.getLogger("pipeline")
 
-Progress = Callable[[str], None]  # receives a stage name: download, transcribe, frames, plan, cut, render
+# progress(stage) when a stage starts, progress(stage, fraction 0..1) while it runs (when the tool reports it).
+# Stages: download, transcribe, frames, plan, cut, render.
+Progress = Callable[..., None]
 
 
-def _noop(_stage: str) -> None:
+def _noop(_stage: str, _fraction: float | None = None) -> None:
     pass
+
+
+def _within(progress: Progress, stage: str) -> Callable[[float], None]:
+    return lambda fraction: progress(stage, fraction)
 
 
 def prepare(job: Job, source: str, settings: config.Settings, *, language: str | None = None,
@@ -41,7 +47,7 @@ def prepare(job: Job, source: str, settings: config.Settings, *, language: str |
     """Download/copy the footage, probe it, transcribe it, make the frame grid. Saved in the job folder."""
     t0 = time.monotonic()
     progress("download")
-    src = download.fetch(source, job.path)
+    src = download.fetch(source, job.path, _within(progress, "download"))
     info = media.probe(src)
     if info.duration > 15 * 60:
         raise PipelineError(f"the video is {info.duration / 60:.0f} minutes long; send at most 15 minutes")
@@ -51,7 +57,7 @@ def prepare(job: Job, source: str, settings: config.Settings, *, language: str |
     elif info.has_audio:
         progress("transcribe")
         media.extract_audio(src, job.file("audio.wav"))
-        words = transcribe.transcribe(job.file("audio.wav"), settings, language)
+        words = transcribe.transcribe(job.file("audio.wav"), settings, language, _within(progress, "transcribe"))
         job.file("audio.wav").unlink(missing_ok=True)
     else:
         words = []
@@ -98,7 +104,8 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
     progress("cut")
     src = job.file(meta["source"])
     duration = media.cut_and_frame(src, job.file("edit.mp4"), [(s.start, s.end) for s in plan.segments],
-                                   has_audio=info.has_audio, framing=plan.framing, focus=plan.crop_focus)
+                                   has_audio=info.has_audio, framing=plan.framing, focus=plan.crop_focus,
+                                   progress=_within(progress, "cut"))
     project = job.file("hf")
     compose.write_project(project, plan=plan, words=words, edit_mp4=job.file("edit.mp4"), duration=duration,
                           vendor_dir=settings.vendor_dir, assets_dir=settings.assets_dir, brand=settings.brand,
@@ -108,7 +115,7 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
         log.warning("lint reported %d error(s); rendering anyway", len(errors))
     t_render = time.monotonic()
     progress("render")
-    render.render(project, job.file("rendered.mp4"), settings)
+    render.render(project, job.file("rendered.mp4"), settings, _within(progress, "render"))
     final = media.finalize(job.file("rendered.mp4"), job.file("draft.mp4"))
     job.file("rendered.mp4").unlink(missing_ok=True)
 

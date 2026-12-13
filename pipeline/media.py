@@ -5,10 +5,13 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 import subprocess
+import threading
+from collections import deque
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
 log = logging.getLogger(__name__)
 
@@ -21,13 +24,20 @@ class PipelineError(RuntimeError):
 
 
 def run(cmd: Sequence[str], *, cwd: Path | None = None, timeout: float | None = None,
-        env: dict | None = None, input_text: str | None = None, check: bool = True) -> subprocess.CompletedProcess:
-    """Run a command; on failure (unless check=False) raise PipelineError with the tail of its output."""
+        env: dict | None = None, input_text: str | None = None, check: bool = True,
+        on_line: Callable[[str], bool | None] | None = None) -> subprocess.CompletedProcess:
+    """Run a command; on failure (unless check=False) raise PipelineError with the tail of its output.
+
+    With on_line, stdout and stderr are read line by line while the command runs (for progress);
+    a line for which on_line returns True is consumed and left out of the error tail."""
     log.debug("$ %s", " ".join(map(str, cmd)))
     try:
-        proc = subprocess.run(list(map(str, cmd)), cwd=cwd, env=env, timeout=timeout, input=input_text,
-                              stdin=None if input_text is not None else subprocess.DEVNULL,
-                              capture_output=True, text=True, errors="replace")
+        if on_line is not None:
+            proc = _stream(cmd, cwd=cwd, env=env, timeout=timeout, on_line=on_line)
+        else:
+            proc = subprocess.run(list(map(str, cmd)), cwd=cwd, env=env, timeout=timeout, input=input_text,
+                                  stdin=None if input_text is not None else subprocess.DEVNULL,
+                                  capture_output=True, text=True, errors="replace")
     except FileNotFoundError as exc:
         raise PipelineError(f"{cmd[0]} is not installed") from exc
     except subprocess.TimeoutExpired as exc:
@@ -36,6 +46,64 @@ def run(cmd: Sequence[str], *, cwd: Path | None = None, timeout: float | None = 
         tail = "\n".join((proc.stderr or proc.stdout).strip().splitlines()[-15:])
         raise PipelineError(f"{Path(str(cmd[0])).name} failed (exit {proc.returncode}):\n{tail}")
     return proc
+
+
+def _stream(cmd: Sequence[str], *, cwd, env, timeout, on_line) -> subprocess.CompletedProcess:
+    """Like subprocess.run, but hands every output line (\\r counts as a line end) to on_line as it comes."""
+    args = list(map(str, cmd))
+    proc = subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, errors="replace")
+    timed_out = threading.Event()
+
+    def kill() -> None:
+        timed_out.set()
+        proc.kill()
+
+    timer = threading.Timer(timeout, kill) if timeout else None
+    if timer:
+        timer.daemon = True
+        timer.start()
+    tail: deque[str] = deque(maxlen=200)
+    try:
+        for line in proc.stdout:
+            line = line.rstrip("\n")
+            try:
+                consumed = on_line(line)
+            except Exception:  # a progress display must never break the job
+                log.debug("progress callback failed", exc_info=True)
+                consumed = False
+            if not consumed and line.strip():
+                tail.append(line)
+        code = proc.wait()
+    finally:
+        if timer:
+            timer.cancel()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        proc.stdout.close()
+    if timed_out.is_set():
+        raise subprocess.TimeoutExpired(args, timeout)
+    return subprocess.CompletedProcess(args, code, "\n".join(tail), "")
+
+
+Fraction = Callable[[float], None]  # progress inside one step, 0..1
+
+
+def ffmpeg_progress(total: float, report: Fraction | None) -> Callable[[str], bool] | None:
+    """on_line for ffmpeg run with `-progress pipe:1`: turns out_time_us into a fraction of `total` seconds."""
+    if report is None or total <= 0:
+        return None
+
+    def on_line(line: str) -> bool:
+        key, _, value = line.partition("=")
+        if key in ("out_time_us", "out_time_ms") and value.strip().isdigit():
+            report(min(1.0, int(value) / 1e6 / total))
+        return bool(_FFMPEG_PROGRESS_KEY.match(line))
+    return on_line
+
+
+_FFMPEG_PROGRESS_KEY = re.compile(r"^[a-z_0-9]+=\S*$")
 
 
 @dataclass
@@ -127,7 +195,7 @@ def _frame_filter(framing: str, focus: float, tag: str = "") -> str:
 
 
 def cut_and_frame(src: Path, out: Path, segments: Sequence[tuple[float, float]], *, has_audio: bool,
-                  framing: str = "crop", focus: float = 0.5) -> float:
+                  framing: str = "crop", focus: float = 0.5, progress: Fraction | None = None) -> float:
     """Cut the segments out of the source, join them, frame to 1080x1920@30. Returns the output length."""
     if not segments:
         raise PipelineError("no segments to cut")
@@ -154,14 +222,17 @@ def cut_and_frame(src: Path, out: Path, segments: Sequence[tuple[float, float]],
         parts.append(f"{''.join(labels)}concat=n={n}:v=1:a=0[v]")
         maps = ["-map", "[v]"]
 
-    cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", src]
+    cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error"]
+    if progress is not None:
+        cmd += ["-progress", "pipe:1", "-nostats"]
+    cmd += ["-i", src]
     if not has_audio:  # always ship an audio track; Instagram and the mixer both expect one
         cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
         maps += ["-map", "1:a", "-shortest"]
     cmd += ["-filter_complex", ";".join(parts), *maps,
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", out]
-    run(cmd)
+    run(cmd, on_line=ffmpeg_progress(sum(end - start for start, end in segments), progress))
     return probe(out).duration
 
 

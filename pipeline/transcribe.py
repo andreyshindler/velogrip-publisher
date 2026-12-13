@@ -7,6 +7,7 @@ import logging
 import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Callable
 
 from .config import Settings
 from .media import PipelineError, run
@@ -29,7 +30,11 @@ class Word:
     p: float = 1.0
 
 
-def transcribe(wav: Path, settings: Settings, language: str | None = None) -> list[Word]:
+_PROGRESS = re.compile(r"progress\s*=\s*(\d+)%")
+
+
+def transcribe(wav: Path, settings: Settings, language: str | None = None,
+               progress: Callable[[float], None] | None = None) -> list[Word]:
     model = settings.whisper_model_path
     if not model.exists():
         raise PipelineError(f"whisper model not found: {model}. Run: docker compose run --rm reels download-models")
@@ -38,10 +43,16 @@ def transcribe(wav: Path, settings: Settings, language: str | None = None) -> li
            "-l", language or settings.language, "-t", settings.whisper_threads,
            "-ml", "1", "-sow",          # one word per segment → word timestamps
            "-sns",                      # suppress non-speech tokens ([music], ♪ …)
-           "-ojf", "-of", out_base, "-np"]
+           "-ojf", "-of", out_base, "-np", "-pp"]
     if settings.vad_model_path.exists():  # skip wind/engine noise; stops "תודה רבה" hallucinations
         cmd += ["--vad", "-vm", settings.vad_model_path]
-    run(cmd, timeout=60 * 60)
+    def on_line(line: str) -> bool:
+        m = _PROGRESS.search(line)
+        if m and progress is not None:
+            progress(int(m.group(1)) / 100)
+        return bool(m)
+
+    run(cmd, timeout=60 * 60, on_line=on_line)
     return parse_whisper_json(out_base.with_suffix(".json"))
 
 
