@@ -43,6 +43,8 @@ def scenario(fake: FakeServices, clip: Path, jobs_dir: Path) -> None:
     for stage in ("מוריד", "מרנדר", "מתוך 6", "▰"):
         assert stage in stages, stages
     assert "הוכנה ב-" in draft1["caption"], draft1["caption"]
+    low_res = any("⚠️ הסרטון הגיע ב-" in t for t in fake.bot_texts(mark))
+    assert low_res == (os.environ.get("EXPECT_LOW_RES") == "1"), f"low-res note shown: {low_res}"
     btn = buttons(draft1)
     job_id = btn["pub"].split(":")[1]
     assert (jobs_dir / job_id / "draft.mp4").exists()

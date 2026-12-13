@@ -88,6 +88,18 @@ def reply_to(message_id: int | None) -> ReplyParameters | None:
     return ReplyParameters(message_id, allow_sending_without_reply=True) if message_id else None
 
 
+MIN_SHORT_SIDE = 1080   # below 1080p the 1080x1920 reel is an upscale; vertical 9:16 crops of landscape even more
+
+
+def low_resolution_warning(meta: dict) -> str | None:
+    """A note for the owner when the footage that arrived is below 1080p (often Telegram's compression)."""
+    info = meta.get("info") or {}
+    width, height = int(info.get("width") or 0), int(info.get("height") or 0)
+    if not width or not height or min(width, height) >= MIN_SHORT_SIDE:
+        return None
+    return texts.LOW_RES.format(width=width, height=height)
+
+
 def clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
@@ -223,7 +235,13 @@ async def run_task(app: Application, task: Task) -> None:
     try:
         try:
             if task.kind == "new":
-                await asyncio.to_thread(pipeline.prepare, job, task.source, ps, progress=progress)
+                meta = await asyncio.to_thread(pipeline.prepare, job, task.source, ps, progress=progress)
+                warning = low_resolution_warning(meta)
+                if warning:
+                    try:
+                        await app.bot.send_message(task.chat_id, warning)
+                    except TelegramError as exc:
+                        log.warning("low-resolution note not sent: %s", exc)
                 result = await asyncio.to_thread(pipeline.draft, job, ps, instruction=state.instruction,
                                                  progress=progress)
             else:

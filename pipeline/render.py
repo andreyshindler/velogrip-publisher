@@ -41,7 +41,8 @@ def lint(project: Path, settings: Settings) -> list[dict]:
 
 def render(project: Path, out: Path, settings: Settings, progress: Callable[[float], None] | None = None) -> Path:
     cmd = [settings.hyperframes_bin, "render", project, "-o", out, "-q", settings.render_quality,
-           "--fps", "30", "--no-browser-gpu"]   # not --quiet: it also hides the @hf-progress lines
+           "--fps", "30", "--no-browser-gpu",   # not --quiet: it also hides the @hf-progress lines
+           "--video-frame-format", "png"]       # footage frames lossless (the default JPEG softens them)
     if settings.render_workers != "auto":
         cmd += ["-w", settings.render_workers]
     run(cmd, cwd=project, timeout=60 * 60, env=_env(), on_line=lambda line: _render_line(line, progress))
