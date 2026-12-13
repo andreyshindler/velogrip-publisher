@@ -29,8 +29,11 @@ as_owner() {  # git must run as the user who owns the checkout (their SSH key, n
 }
 git_() { as_owner git -C "$REPO" "$@"; }
 
+# Set when this script re-ran itself after the pull brought a new version of it (see below).
+CONTINUE_FROM="${DEPLOY_CONTINUE_FROM:-}"
+
 # Timer run: stay silent unless main has new commits (no log, no result, no Telegram message).
-if [ "${AUTO:-0}" = 1 ] && [ ! -f "$STATE/request.json" ]; then
+if [ -z "$CONTINUE_FROM" ] && [ "${AUTO:-0}" = 1 ] && [ ! -f "$STATE/request.json" ]; then
   git_ fetch -q origin "$BRANCH" 2>/dev/null || exit 0
   target="$(git_ rev-parse "origin/$BRANCH")"
   [ "$(git_ rev-parse HEAD)" = "$target" ] && exit 0
@@ -40,7 +43,9 @@ if [ "${AUTO:-0}" = 1 ] && [ ! -f "$STATE/request.json" ]; then
 fi
 
 # The request from the bot (chat id, message id, request id); a manual run has none.
-if [ -f "$STATE/request.json" ]; then
+if [ -n "$CONTINUE_FROM" ]; then
+  :   # running.json is already there
+elif [ -f "$STATE/request.json" ]; then
   mv "$STATE/request.json" "$STATE/running.json"
 else
   printf '{"request_id": "manual-%s"}\n' "$(date +%s)" > "$STATE/running.json"
@@ -48,7 +53,7 @@ fi
 
 compose() { (cd "$REPO" && $COMPOSE "$@"); }
 
-STATUS=failed MESSAGE="" OLD="" NEW="" COMMITS=""
+STATUS=failed MESSAGE="" OLD="" NEW="" COMMITS="" REEXEC=0
 
 finish() {
   STATUS="$STATUS" MESSAGE="$MESSAGE" OLD="$OLD" NEW="$NEW" COMMITS="$COMMITS" \
@@ -85,6 +90,12 @@ rollback() {  # $1 = reason
 }
 
 deploy() {
+  if [ -n "$CONTINUE_FROM" ]; then
+    OLD="$CONTINUE_FROM"; NEW="$(git_ rev-parse HEAD)"
+    COMMITS="$(git_ log --format='%h %s' "$OLD..$NEW" | head -15)"
+    echo "== continuing with the new deploy.sh"
+    build_and_restart; return
+  fi
   echo "== deploy $(date -Is) in $REPO"
   OLD="$(git_ rev-parse HEAD)" || { MESSAGE="not a git checkout"; return; }
   echo "== git fetch"
@@ -105,6 +116,19 @@ deploy() {
   COMMITS="$(git_ log --format='%h %s' "$OLD..$NEW" | head -15)"
   git_ merge -q --ff-only "origin/$BRANCH" || { MESSAGE="cannot fast-forward to origin/$BRANCH"; return; }
 
+  # This merge changed deploy.sh itself: let the new version do the rest of the deploy,
+  # so a change to the deploy steps applies right away and not one merge later.
+  if ! git_ diff --quiet "$OLD" "$NEW" -- deploy/deploy.sh; then
+    if bash -n "$REPO/deploy/deploy.sh"; then
+      echo "== deploy.sh changed: continuing with the new version"
+      REEXEC=1; return
+    fi
+    rollback "the new deploy.sh has a syntax error"; return
+  fi
+  build_and_restart
+}
+
+build_and_restart() {
   if $DOCKER image inspect "$IMAGE:latest" >/dev/null 2>&1; then
     $DOCKER tag "$IMAGE:latest" "$IMAGE:previous"
   fi
@@ -144,6 +168,9 @@ deploy() {
   rollback "the new bot did not start within ${HEALTH_TIMEOUT}s"
 }
 
-deploy > "$LOG" 2>&1
+if [ -n "$CONTINUE_FROM" ]; then deploy >> "$LOG" 2>&1; else deploy > "$LOG" 2>&1; fi
+if [ "$REEXEC" = 1 ]; then
+  exec env DEPLOY_CONTINUE_FROM="$OLD" "$REPO/deploy/deploy.sh"
+fi
 finish
 [ "$STATUS" != failed ]

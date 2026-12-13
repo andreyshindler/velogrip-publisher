@@ -114,4 +114,24 @@ commit "v6 server settings"
 FAKE_TGAPI=1 AUTO=1 "$VPS/deploy/deploy.sh" || fail "deploy with the local server failed"
 grep -q "compose --profile bigfiles up -d --no-build telegram-bot-api" "$CALLS" || fail "local server not updated"
 echo "✓ local Bot API server updated when in use"
+
+# 9. a merge that changes deploy.sh: the new version does the rest of that same deploy
+: > "$CALLS"
+(cd "$T/work" && sed -i 's|^build_and_restart() {$|build_and_restart() {\n  echo "compose NEW-DEPLOY-SCRIPT" >> "$CALLS"|' deploy/deploy.sh \
+  && grep -q NEW-DEPLOY-SCRIPT deploy/deploy.sh && git commit -qam "v7 new deploy steps" && git push -q origin main)
+AUTO=1 "$VPS/deploy/deploy.sh" || fail "deploy with a new deploy.sh failed"
+grep -q "NEW-DEPLOY-SCRIPT" "$CALLS" || fail "the new deploy.sh did not run"
+[ "$(grep -c "compose build bot" "$CALLS")" = 1 ] || fail "built more than once"
+[ "$(result status)" = updated ] && [ "$(head_msg)" = "v7 new deploy steps" ] || fail "status $(result status)"
+grep -q "continuing with the new deploy.sh" "$STATE/deploy.log" || fail "log lost the first half"
+grep -q "== git fetch" "$STATE/deploy.log" || fail "log lost the first half"
+[ ! -f "$STATE/running.json" ] && [ ! -f "$STATE/request.json" ] || fail "request files left behind"
+echo "✓ changed deploy.sh takes effect in the same deploy"
+
+# 10. a deploy.sh with a syntax error is not run: rolled back
+(cd "$T/work" && echo 'if then fi (' >> deploy/deploy.sh && git commit -qam "v8 broken deploy.sh" && git push -q origin main)
+AUTO=1 "$VPS/deploy/deploy.sh" && fail "broken deploy.sh reported success"
+[ "$(head_msg)" = "v7 new deploy steps" ] || fail "not rolled back: $(head_msg)"
+grep -q "syntax error" "$STATE/result.json" || fail "wrong message"
+echo "✓ broken deploy.sh → rolled back"
 echo "ALL GOOD"
