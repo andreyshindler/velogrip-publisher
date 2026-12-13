@@ -23,7 +23,7 @@ Telegram bot on VPS srv1515969 that turns raw MTB clips into captioned Instagram
 
 ## Code layout (everything runs in Docker)
 
-- `Dockerfile` – Ubuntu 24.04: ffmpeg, yt-dlp (pip), whisper.cpp (built from source, `WHISPER_NATIVE=ON` = tuned for the building CPU), Node 22 + `hyperframes` + its pinned chrome-headless-shell, Claude Code CLI, GSAP + Heebo font vendored to `/opt/velogrip/vendor` (no CDN at render time). Runs as user `app` (uid 1000); `docker/entrypoint.sh` fixes volume ownership and drops privileges.
+- `Dockerfile` – Ubuntu 24.04: ffmpeg, yt-dlp (pip), whisper.cpp (built from source, `WHISPER_NATIVE=ON` = tuned for the building CPU), Node 22 + `hyperframes` + its pinned chrome-headless-shell, Claude Code CLI, GSAP + Heebo font vendored to `/opt/velogrip/vendor` (no CDN at render time). Runs as user `app` (uid = build arg `APP_UID` from `.env`, default 1000; on srv1515969 the user `komodo` is 1001); `docker/entrypoint.sh` fixes volume ownership and drops privileges.
 - `docker-compose.yml` – service `reels`; volumes `./jobs`, `./models`, `./assets`. Subcommands: `doctor`, `download-models`, `reel <source> [options]`.
 - `pipeline/` – `run.py` (CLI + `prepare()`/`draft()` used by the bot), `download.py`, `media.py` (ffprobe/ffmpeg), `transcribe.py` (whisper.cpp JSON → words, hallucination filter), `editor.py` (Claude prompt + `--json-schema`), `plan.py` (EditPlan validation, time mapping, no-AI fallback), `compose.py` (HyperFrames HTML), `render.py`, `jobs.py` (job folders, `sweep_stale`).
 - `pipeline/publish.py` – Instagram resumable upload → wait for FINISHED → media_publish → permalink (`IG_GRAPH_URL` / `IG_RUPLOAD_URL` override the hosts for tests).

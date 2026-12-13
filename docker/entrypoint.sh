@@ -4,7 +4,7 @@ set -euo pipefail
 
 for d in "${JOBS_DIR:-/app/jobs}" "${MODELS_DIR:-/models}" "${RUN_DIR:-/app/run}"; do
   mkdir -p "$d"
-  if [ "$(id -u)" = "0" ] && [ "$(stat -c %u "$d")" != "1000" ]; then
+  if [ "$(id -u)" = "0" ] && [ "$(stat -c %u "$d")" != "$(id -u app)" ]; then
     chown app:app "$d" || true
   fi
 done

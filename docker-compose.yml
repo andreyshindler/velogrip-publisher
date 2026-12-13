@@ -14,6 +14,7 @@ x-reels: &reels
     args:
       WHISPER_NATIVE: "ON"     # OFF if you build the image on another machine than the VPS
       GIT_COMMIT: ${GIT_COMMIT:-dev}   # set by deploy/deploy.sh; shown by /version
+      APP_UID: ${APP_UID:-1000}        # `id -u` of the VPS user, set in .env
   image: velogrip-publisher:latest
   env_file: .env
   environment:

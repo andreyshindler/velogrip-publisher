@@ -97,9 +97,12 @@ RUN python3 -m venv /opt/venv \
  && pip install --no-cache-dir -r /tmp/requirements.txt \
  && rm /tmp/requirements.txt
 
-# Unprivileged user (the entrypoint drops to it after fixing volume ownership)
+# Unprivileged user (the entrypoint drops to it after fixing volume ownership).
+# APP_UID = `id -u` of the VPS user, so jobs/, models/ and run/ on the host belong to them.
+ARG APP_UID=1000
 RUN userdel -r ubuntu 2>/dev/null || true \
- && useradd --create-home --uid 1000 --shell /bin/bash app \
+ && groupadd --gid "${APP_UID}" app \
+ && useradd --create-home --uid "${APP_UID}" --gid app --shell /bin/bash app \
  && chown -R app:app "${HYPERFRAMES_CACHE_DIR}"
 
 WORKDIR /app

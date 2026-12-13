@@ -12,9 +12,11 @@ STATE="$REPO/run/deploy"
 command -v python3 >/dev/null || { echo "python3 is needed on the host" >&2; exit 1; }
 command -v flock >/dev/null || { echo "flock (util-linux) is needed on the host" >&2; exit 1; }
 
-# The bot container runs as uid 1000 and must be able to drop a request file here.
+# The bot container must be able to drop a request file here: use the image's app uid (APP_UID).
+APP_ID="$(docker run --rm --entrypoint id velogrip-publisher:latest -u app 2>/dev/null || true)"
+case "$APP_ID" in ''|*[!0-9]*) echo "build the image first: docker compose build" >&2; exit 1 ;; esac
 mkdir -p "$STATE"
-chown 1000:1000 "$REPO/run" "$STATE"
+chown "$APP_ID:$APP_ID" "$REPO/run" "$STATE"
 chmod 0755 "$REPO/deploy/deploy.sh"
 
 cat > /etc/systemd/system/velogrip-deploy.service <<UNIT
@@ -72,6 +74,6 @@ UNIT
 systemctl daemon-reload
 systemctl enable --now velogrip-deploy.path velogrip-deploy-poll.timer
 date -Is > "$STATE/installed"
-chown 1000:1000 "$STATE/installed"
+chown "$APP_ID:$APP_ID" "$STATE/installed"
 echo "✓ installed: merges to main deploy within ~2 minutes; /deploy in the bot deploys now."
 echo "  logs: journalctl -u velogrip-deploy.service   ·   last run: $STATE/deploy.log"
