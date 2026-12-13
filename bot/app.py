@@ -24,12 +24,13 @@ from telegram.ext import (Application, ApplicationBuilder, ApplicationHandlerSto
 
 from pipeline import config as pipeline_config
 from pipeline import media
+from pipeline import reference
 from pipeline import run as pipeline
 from pipeline.jobs import Job
 from pipeline.publish import IGConfig, PublishError, publish_reel
 
 from . import deploy, texts
-from .progress import NEW, REVISE, Tracker, clock
+from .progress import NEW, REVISE, STYLE, Tracker, clock
 from .config import BotSettings, load
 from .state import DRAFT, FAILED, PUBLISHING, QUEUED, SCHEDULED, WORKING, JobState, all_states
 from .timeparse import ScheduleError, describe, parse_when
@@ -37,6 +38,7 @@ from .timeparse import ScheduleError, describe, parse_when
 log = logging.getLogger("bot")
 
 URL = re.compile(r"https?://\S+")
+STYLE_WORD = re.compile(r"^\s*סגנון\b[\s:,-]*")
 JOB_ID = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{6}$")
 TELEGRAM_VIDEO_LIMIT = 49_000_000   # the cloud Bot API refuses uploads over 50 MB
 CAPTION_LIMIT = 1024
@@ -46,7 +48,7 @@ CAPTION_LIMIT = 1024
 class Task:
     job_id: str
     chat_id: int
-    kind: str                 # "new" | "revise"
+    kind: str                 # "new" | "revise" | "style" (analyse a reference reel, nothing is published)
     source: str = ""
     feedback: str = ""
     status_message_id: int | None = None
@@ -212,7 +214,7 @@ async def worker(app: Application) -> None:
         task: Task = await queue.get()
         app.bot_data["busy"] = task
         try:
-            await run_task(app, task)
+            await (run_style(app, task) if task.kind == "style" else run_task(app, task))
         except Exception:  # never let one job kill the worker
             log.exception("task %s failed", task.job_id)
         finally:
@@ -274,6 +276,62 @@ async def run_task(app: Application, task: Task) -> None:
         await app.bot.delete_message(task.chat_id, task.status_message_id)
     except TelegramError:
         pass
+
+
+async def run_style(app: Application, task: Task) -> None:
+    """Analyse a reference reel and send back its frame sheets, cut rhythm and transcript."""
+    job = Job.open(_jobs_dir(app), task.job_id)
+    tracker, progress = _tracked(app, task.chat_id, task.status_message_id, STYLE)
+    redraw = asyncio.create_task(_redraw(app, task.chat_id, task.status_message_id, tracker))
+    try:
+        try:
+            ref = await asyncio.to_thread(reference.analyze, job.path, task.source, _ps(app), progress)
+        finally:
+            redraw.cancel()
+    except Exception as exc:
+        log.exception("style analysis failed for %s", task.job_id)
+        error = clip(str(exc), 700)
+        if "instagram" in task.source.lower():
+            error += texts.STYLE_LOGIN
+        await set_status(app.bot, task.chat_id, task.status_message_id, texts.STYLE_FAILED.format(error=error))
+        job.cleanup()
+        return
+    try:
+        await send_style(app, task.chat_id, ref)
+        try:
+            await app.bot.delete_message(task.chat_id, task.status_message_id)
+        except TelegramError:
+            pass
+    finally:
+        job.cleanup()
+
+
+def style_report(ref: reference.Reference) -> str:
+    info = ref.info
+    cuts = (texts.STYLE_CUTS.format(times=", ".join(f"{t:g}" for t in ref.cuts)) if ref.cuts
+            else texts.STYLE_NO_CUTS)
+    if not info.has_audio:
+        audio = texts.STYLE_AUDIO_NONE
+    elif not ref.words:
+        audio = texts.STYLE_AUDIO_SILENT
+    else:
+        audio = texts.STYLE_AUDIO_WORDS.format(count=len(ref.words))
+    return texts.STYLE_REPORT.format(
+        duration=info.duration, width=info.width, height=info.height,
+        orientation=texts.ORIENTATION.get(info.orientation, info.orientation), fps=info.fps,
+        shots=ref.shots, average=ref.average_shot, cuts=clip(cuts, 1500), audio=audio,
+        sheets=len(ref.sheets), interval=ref.interval)
+
+
+async def send_style(app: Application, chat_id: int, ref: reference.Reference) -> None:
+    await app.bot.send_message(chat_id, style_report(ref))
+    transcript = ref.transcript()
+    if transcript:
+        await app.bot.send_message(chat_id, texts.STYLE_TRANSCRIPT.format(text=clip(transcript, 3800)))
+    for i, sheet in enumerate(ref.sheets, 1):
+        with sheet.open("rb") as fh:   # as a file, not a photo: Telegram would shrink the sheet
+            await app.bot.send_document(chat_id, document=fh, filename=f"style_{i}.jpg",
+                                        caption=f"🖼️ {i}/{len(ref.sheets)}", read_timeout=120, write_timeout=300)
 
 
 # ------------------------------------------------------------------------------- publishing
@@ -349,6 +407,20 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await update.effective_message.reply_text(texts.CANCELLED if gone else texts.NOTHING_TO_CANCEL)
 
 
+async def cmd_style(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
+    link = URL.search(msg.text or "")
+    if not link:
+        await msg.reply_text(texts.STYLE_NEED_LINK)
+        return
+    await enqueue_style(context, msg, link.group(0))
+
+
+async def enqueue_style(context: ContextTypes.DEFAULT_TYPE, msg: Message, source: str, job: Job | None = None) -> None:
+    job = job or Job.create(_jobs_dir(context))     # no state.json: nothing to approve, swept if left over
+    await enqueue(context.application, Task(job.id, msg.chat_id, "style", source=source), msg)
+
+
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     tz = _bs(context).timezone
     lines = []
@@ -373,9 +445,10 @@ async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if (video.file_size or 0) > limit * 1_000_000:
         await msg.reply_text(texts.TOO_BIG.format(limit=limit))
         return
+    style = bool(STYLE_WORD.match(msg.caption or ""))
     job = Job.create(_jobs_dir(context))
-    state = JobState(job.id, msg.chat_id, instruction=(msg.caption or "").strip())
-    state.save(_jobs_dir(context))
+    if not style:
+        JobState(job.id, msg.chat_id, instruction=(msg.caption or "").strip()).save(_jobs_dir(context))
     ext = Path(getattr(video, "file_name", None) or "clip.mp4").suffix.lower() or ".mp4"
     target = job.file(f"upload{ext}")
     try:
@@ -398,7 +471,10 @@ async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         else:
             await msg.reply_text(texts.DOWNLOAD_FAILED.format(error=exc))
         return
-    await enqueue(context.application, Task(job.id, msg.chat_id, "new", source=str(job.file(f"upload{ext}"))), msg)
+    if style:
+        await enqueue_style(context, msg, str(target), job)
+        return
+    await enqueue(context.application, Task(job.id, msg.chat_id, "new", source=str(target)), msg)
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -438,6 +514,12 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     link = URL.search(text)
+    if STYLE_WORD.match(text):
+        if link:
+            await enqueue_style(context, msg, link.group(0))
+        else:
+            await msg.reply_text(texts.STYLE_NEED_LINK)
+        return
     if not link:
         await msg.reply_text(texts.NOT_VIDEO)
         return
@@ -616,6 +698,7 @@ async def recover(app: Application) -> None:
 async def post_init(app: Application) -> None:
     app.bot_data.update(queue=asyncio.Queue(), busy=None, awaiting={})
     await app.bot.set_my_commands([("help", "איך זה עובד"), ("status", "מה בעבודה ומה מתוזמן"),
+                                   ("style", "ניתוח סגנון של ריל לדוגמה"),
                                    ("cancel", "ביטול הפעולה שמחכה לתשובה"),
                                    ("deploy", "עדכון הבוט לגרסה האחרונה"), ("version", "הגרסה שרצה")])
     await recover(app)
@@ -646,6 +729,7 @@ def build_app(settings: BotSettings, ps: pipeline_config.Settings) -> Applicatio
     app.add_handler(CommandHandler(["start", "help"], cmd_help))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("style", cmd_style))
     app.add_handler(CommandHandler("deploy", cmd_deploy))
     app.add_handler(CommandHandler("version", cmd_version))
     app.add_handler(CallbackQueryHandler(on_deploy_button, pattern=r"^deploy:"))

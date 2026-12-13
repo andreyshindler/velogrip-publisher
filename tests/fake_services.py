@@ -198,7 +198,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send({"ok": True, "result": {"file_id": fid, "file_unique_id": fid + "u",
                                                       "file_size": path.stat().st_size if path.exists() else 1,
                                                       "file_path": str(path) if fake.local_files else fid}})
-        if method in ("sendMessage", "sendVideo", "editMessageText", "editMessageReplyMarkup"):
+        if method in ("sendMessage", "sendVideo", "sendDocument", "editMessageText", "editMessageReplyMarkup"):
             chat_id = int(fields.get("chat_id") or 0)
             with fake.lock:
                 fake.next_message += 1
@@ -211,6 +211,9 @@ class _Handler(BaseHTTPRequestHandler):
             if method == "sendVideo":
                 msg["video"] = {"file_id": "out", "file_unique_id": "outu", "width": 1080, "height": 1920,
                                 "duration": 1}
+                msg["caption"] = fields.get("caption", "")
+            if method == "sendDocument":
+                msg["document"] = {"file_id": "doc", "file_unique_id": "docu"}
                 msg["caption"] = fields.get("caption", "")
             return self._send({"ok": True, "result": msg})
         return self._send({"ok": True, "result": True})   # deleteWebhook, setMyCommands, answerCallbackQuery …

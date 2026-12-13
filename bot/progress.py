@@ -14,6 +14,7 @@ from . import texts
 
 NEW = ("download", "transcribe", "frames", "plan", "cut", "render")
 REVISE = ("plan", "cut", "render")
+STYLE = ("download", "transcribe", "frames")   # analysing a reference reel
 
 # Rough share of the total time of each step on a small CPU-only VPS (only the ratios matter).
 WEIGHTS = {"download": 4, "transcribe": 26, "frames": 4, "plan": 14, "cut": 10, "render": 42}
