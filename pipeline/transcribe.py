@@ -32,6 +32,18 @@ class Word:
 
 _PROGRESS = re.compile(r"progress\s*=\s*(\d+)%")
 
+# whisper.cpp's DTW presets (alignment heads per model)
+DTW_PRESETS = {"tiny", "tiny.en", "base", "base.en", "small", "small.en", "medium", "medium.en",
+               "large.v1", "large.v2", "large.v3", "large.v3.turbo"}
+DTW_LEAD = 0.25   # DTW marks a word ~0.25 s after it starts (measured): show it that much earlier
+
+
+def dtw_preset(model: str) -> str | None:
+    """'large-v3-turbo-q5_0' → 'large.v3.turbo' (None for a model without a preset, e.g. a custom path)."""
+    name = Path(model).name.removeprefix("ggml-").removesuffix(".bin")
+    name = re.sub(r"-q\d+_\d+$|-q\d+$|-f16$|-f32$", "", name).replace("-", ".")
+    return name if name in DTW_PRESETS else None
+
 
 def transcribe(wav: Path, settings: Settings, language: str | None = None,
                progress: Callable[[float], None] | None = None) -> list[Word]:
@@ -44,7 +56,10 @@ def transcribe(wav: Path, settings: Settings, language: str | None = None,
            "-ml", "1", "-sow",          # one word per segment → word timestamps
            "-sns",                      # suppress non-speech tokens ([music], ♪ …)
            "-ojf", "-of", out_base, "-np", "-pp"]
-    if settings.vad_model_path.exists():  # skip wind/engine noise; stops "תודה רבה" hallucinations
+    preset = dtw_preset(settings.whisper_model)
+    if preset:   # token timestamps aligned on the audio (DTW): the word timing the captions follow
+        cmd += ["-dtw", preset, "-nfa"]          # DTW does not work with flash attention
+    if settings.whisper_vad and settings.vad_model_path.exists():
         cmd += ["--vad", "-vm", settings.vad_model_path]
     def on_line(line: str) -> bool:
         m = _PROGRESS.search(line)
@@ -59,21 +74,47 @@ def transcribe(wav: Path, settings: Settings, language: str | None = None,
 def parse_whisper_json(path: Path) -> list[Word]:
     data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     words: list[Word] = []
+    aligned: dict[int, float] = {}       # id(word) → DTW time of its first token (seconds)
     for seg in data.get("transcription", []):
         text = (seg.get("text") or "").strip()
         if not text or (text.startswith("[") and text.endswith("]")):
             continue
         offsets = seg.get("offsets") or {}
         start, end = offsets.get("from", 0) / 1000.0, offsets.get("to", 0) / 1000.0
-        probs = [t.get("p", 1.0) for t in seg.get("tokens", [])
-                 if not str(t.get("text", "")).startswith("[_")]
+        tokens = [t for t in seg.get("tokens", []) if not str(t.get("text", "")).startswith("[_")]
+        probs = [t.get("p", 1.0) for t in tokens]
         p = sum(probs) / len(probs) if probs else 1.0
         if words and text in {".", ",", "?", "!", "…"}:  # glue punctuation onto the previous word
             words[-1].text += text
             words[-1].end = max(words[-1].end, end)
             continue
-        words.append(Word(start=round(start, 3), end=round(max(end, start + 0.05), 3), text=text, p=round(p, 3)))
-    return drop_hallucinations(drop_repetitions(words))
+        word = Word(start=round(start, 3), end=round(max(end, start + 0.05), 3), text=text, p=round(p, 3))
+        dtw = [t["t_dtw"] for t in tokens if isinstance(t.get("t_dtw"), (int, float)) and t["t_dtw"] >= 0]
+        if dtw:
+            aligned[id(word)] = dtw[0] / 100.0   # centiseconds
+        words.append(word)
+    # Filter on whisper's own segment times (a stretched-out "word" is noise), then time what is left by DTW.
+    return retime(drop_hallucinations(drop_repetitions(words)), aligned)
+
+
+def retime(words: list[Word], aligned: dict[int, float]) -> list[Word]:
+    """Word starts from the DTW alignment (accurate to ~0.1 s; whisper's segment times can be seconds off,
+    worst on the first word after a pause). Each word lasts until the next one, at most 1.2 s."""
+    if not words or not any(id(w) in aligned for w in words):
+        return words
+    starts: list[float] = []
+    for w in words:
+        t = aligned.get(id(w))
+        t = max(0.0, t - DTW_LEAD) if t is not None else w.start
+        if starts:
+            t = max(t, starts[-1] + 0.05)          # keep the order
+        starts.append(t)
+    out: list[Word] = []
+    for i, (w, start) in enumerate(zip(words, starts)):
+        limit = starts[i + 1] if i + 1 < len(words) else start + max(0.3, min(1.2, w.end - w.start))
+        end = min(limit, start + 1.2)
+        out.append(Word(start=round(start, 3), end=round(max(end, start + 0.1), 3), text=w.text, p=w.p))
+    return out
 
 
 def _norm(text: str) -> str:

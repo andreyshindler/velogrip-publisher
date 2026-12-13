@@ -31,6 +31,7 @@ class Settings:
     whisper_bin: str
     whisper_model: str
     whisper_threads: int
+    whisper_vad: bool
     language: str
     editor: str  # "claude" or "auto" (no LLM, heuristic plan)
     claude_bin: str
@@ -64,6 +65,8 @@ def load() -> Settings:
         whisper_bin=_env("WHISPER_BIN", "whisper-cli"),
         whisper_model=_env("WHISPER_MODEL", "large-v3-turbo-q5_0"),
         whisper_threads=int(_env("WHISPER_THREADS", str(os.cpu_count() or 2))),
+        # VAD is faster, but whisper.cpp misplaces the first word after a pause by seconds; off by default
+        whisper_vad=_env("WHISPER_VAD", "0").strip().lower() in ("1", "true", "yes"),
         language=_env("REEL_LANGUAGE", "he"),
         editor=_env("REEL_EDITOR", "claude"),
         claude_bin=_env("CLAUDE_BIN", "claude"),
