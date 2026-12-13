@@ -26,7 +26,7 @@ from pipeline import run as pipeline
 from pipeline.jobs import Job
 from pipeline.publish import IGConfig, PublishError, publish_reel
 
-from . import texts
+from . import deploy, texts
 from .config import BotSettings, load
 from .state import DRAFT, FAILED, PUBLISHING, QUEUED, SCHEDULED, WORKING, JobState, all_states
 from .timeparse import ScheduleError, describe, parse_when
@@ -422,6 +422,64 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await query.message.reply_text(texts.DELETED)
 
 
+# ------------------------------------------------------------------------------- deploy
+async def cmd_version(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.effective_message.reply_text(texts.VERSION.format(version=deploy.version()))
+
+
+async def cmd_deploy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
+    if not deploy.installed():
+        await msg.reply_text(texts.DEPLOY_NOT_INSTALLED)
+        return
+    if deploy.in_progress():
+        await msg.reply_text(texts.DEPLOY_RUNNING)
+        return
+    busy = context.bot_data.get("busy") or context.bot_data["queue"].qsize()
+    await msg.reply_text(
+        texts.DEPLOY_CONFIRM.format(version=deploy.version(), busy=texts.DEPLOY_BUSY_WARNING if busy else ""),
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(texts.BTN_DEPLOY, callback_data="deploy:go"),
+                                            InlineKeyboardButton(texts.BTN_NO, callback_data="deploy:no")]]))
+
+
+async def on_deploy_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    if query.data != "deploy:go":
+        await query.message.delete()
+        return
+    if deploy.in_progress():
+        await query.edit_message_text(texts.DEPLOY_RUNNING)
+        return
+    deploy.request(query.message.chat_id, query.message.message_id)
+    await query.edit_message_text(texts.DEPLOY_STARTED)
+
+
+async def report_deploy(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Runs every few seconds: tell the owner how the last deploy went (also after the bot restarted)."""
+    result = deploy.unreported_result()
+    if result is None:
+        return
+    if result.get("status") == "updated":
+        text = (texts.DEPLOY_AUTO if result.get("trigger") == "auto" else texts.DEPLOY_OK).format(old=result.get("old"), new=result.get("new"),
+                                      commits="\n".join(f"• {c}" for c in result.get("commits", [])))
+    elif result.get("status") == "uptodate":
+        text = texts.DEPLOY_UPTODATE.format(old=result.get("old"))
+    else:
+        log = "\n".join(result.get("log_tail", [])[-12:])
+        text = texts.DEPLOY_FAILED.format(message=result.get("message"), old=result.get("old") or "?",
+                                          log=clip(log, 2500))
+    chats = [result["chat_id"]] if result.get("chat_id") else sorted(_bs(context).allowed_users)
+    try:
+        for chat in chats:
+            await context.bot.send_message(chat, clip(text, 4000),
+                                           reply_parameters=reply_to(result.get("message_id")))
+    except TelegramError as exc:
+        log.warning("deploy report failed: %s", exc)
+        return
+    deploy.mark_reported(result)
+
+
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     log.error("handler error", exc_info=context.error)
 
@@ -485,12 +543,14 @@ async def recover(app: Application) -> None:
 async def post_init(app: Application) -> None:
     app.bot_data.update(queue=asyncio.Queue(), busy=None, awaiting={})
     await app.bot.set_my_commands([("help", "איך זה עובד"), ("status", "מה בעבודה ומה מתוזמן"),
-                                   ("cancel", "ביטול הפעולה שמחכה לתשובה")])
+                                   ("cancel", "ביטול הפעולה שמחכה לתשובה"),
+                                   ("deploy", "עדכון הבוט לגרסה האחרונה"), ("version", "הגרסה שרצה")])
     await recover(app)
     # a plain asyncio task: Application.stop() would wait forever for an app.create_task() loop
     app.bot_data["worker"] = asyncio.get_running_loop().create_task(worker(app))
     app.job_queue.run_repeating(sweep, interval=3600, first=60, name="sweep")
-    log.info("bot ready (local Bot API: %s)", _bs(app).local_mode)
+    app.job_queue.run_repeating(report_deploy, interval=5, first=1, name="deploy-report")
+    log.info("bot ready (version %s, local Bot API: %s)", deploy.version(), _bs(app).local_mode)
 
 
 async def post_stop(app: Application) -> None:
@@ -513,6 +573,9 @@ def build_app(settings: BotSettings, ps: pipeline_config.Settings) -> Applicatio
     app.add_handler(CommandHandler(["start", "help"], cmd_help))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("deploy", cmd_deploy))
+    app.add_handler(CommandHandler("version", cmd_version))
+    app.add_handler(CallbackQueryHandler(on_deploy_button, pattern=r"^deploy:"))
     app.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, on_video))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_handler(CallbackQueryHandler(on_button))

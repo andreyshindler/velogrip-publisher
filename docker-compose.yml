@@ -13,15 +13,18 @@ x-reels: &reels
     context: .
     args:
       WHISPER_NATIVE: "ON"     # OFF if you build the image on another machine than the VPS
+      GIT_COMMIT: ${GIT_COMMIT:-dev}   # set by deploy/deploy.sh; shown by /version
   image: velogrip-publisher:latest
   env_file: .env
   environment:
     JOBS_DIR: /app/jobs
     MODELS_DIR: /models
+    RUN_DIR: /app/run
   volumes:
     - ./jobs:/app/jobs           # job folders + jobs/in (drop clips here) + jobs/out (CLI results)
     - ./models:/models           # whisper models (~550 MB), downloaded once
     - ./assets:/app/assets:ro    # brand.json, logo.png (edit without rebuilding)
+    - ./run:/app/run             # deploy requests/results shared with the host (deploy/install.sh)
     - tg-bot-api:/var/lib/telegram-bot-api   # files the local Bot API server downloaded (bigfiles)
   shm_size: 1gb                  # headless Chrome needs more than Docker's 64 MB default
   # Leave headroom for the other services on the VPS:

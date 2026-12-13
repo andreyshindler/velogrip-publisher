@@ -10,7 +10,9 @@ HELP = """🚵 שלום! אני הבוט של VeloGrip לרילס.
 
 פקודות:
 /status  מה בעבודה ומה מתוזמן
-/cancel  ביטול הפעולה שמחכה לתשובה שלך"""
+/cancel  ביטול הפעולה שמחכה לתשובה שלך
+/deploy  עדכון הבוט לגרסה האחרונה מ-GitHub
+/version הגרסה שרצה עכשיו"""
 
 STAGES = {
     "queued": "⏳ בתור…",
@@ -64,3 +66,17 @@ BTN_REEDIT = "🔁 ערוך שוב"
 BTN_DELETE = "🗑️ מחק"
 BTN_YES = "✅ כן, לפרסם"
 BTN_NO = "↩️ לא"
+
+DEPLOY_CONFIRM = ("🚀 לעדכן את הבוט לגרסה האחרונה ב-GitHub (main)?\n"
+                  "גרסה נוכחית: {version}\nהבוט יופעל מחדש, הבנייה לוקחת כמה דקות.{busy}")
+DEPLOY_BUSY_WARNING = "\n\n⚠️ יש עכשיו עבודה על סרטון. היא תיקטע ותצטרך לשלוח אותו שוב."
+DEPLOY_NOT_INSTALLED = ("ה-deploy האוטומטי עוד לא מותקן ב-VPS. הרץ שם פעם אחת:\n"
+                        "sudo deploy/install.sh")
+DEPLOY_RUNNING = "⏳ deploy כבר רץ, אעדכן כשיסתיים."
+DEPLOY_STARTED = "🚀 deploy התחיל: מושך מ-GitHub, בונה ומפעיל מחדש. אעדכן כשיסתיים."
+DEPLOY_OK = "✅ deploy הצליח: {old} ← {new}\n{commits}"
+DEPLOY_AUTO = "🔄 עדכון אוטומטי אחרי merge ל-main: {old} ← {new}\n{commits}"
+DEPLOY_UPTODATE = "✅ הבוט כבר בגרסה האחרונה ({old})."
+DEPLOY_FAILED = "❌ deploy נכשל: {message}\nהגרסה הקודמת ({old}) ממשיכה לרוץ.\n\n{log}"
+VERSION = "🏷️ גרסה: {version}"
+BTN_DEPLOY = "🚀 כן, לעדכן"

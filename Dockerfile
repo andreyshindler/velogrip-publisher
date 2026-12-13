@@ -111,5 +111,9 @@ COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod 0755 /usr/local/bin/entrypoint.sh scripts/*.sh \
  && mkdir -p /app/jobs /models && chown app:app /app/jobs /models
 
+# Last, so a new commit only changes this tiny layer
+ARG GIT_COMMIT=dev
+ENV APP_VERSION=${GIT_COMMIT}
+
 ENTRYPOINT ["tini", "--", "entrypoint.sh"]
 CMD ["doctor"]
