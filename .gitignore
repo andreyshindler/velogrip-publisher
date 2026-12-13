@@ -1,0 +1,8 @@
+.env
+jobs/
+models/
+node_modules/
+__pycache__/
+*.mp4
+*.mov
+*.wav
