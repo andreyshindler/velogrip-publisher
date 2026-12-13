@@ -76,17 +76,24 @@ class FakeServices:
             self.updates.append(update)
             self.lock.notify_all()
 
-    def _message(self, user_id: int, **extra) -> dict:
+    def _message(self, user_id: int, chat: dict | None = None, **extra) -> dict:
         with self.lock:
             self.next_message += 1
             mid = self.next_message
         user = {"id": user_id, "is_bot": False, "first_name": "Owner"}
-        return {"message_id": mid, "date": int(time.time()), "chat": {"id": user_id, "type": "private"},
+        return {"message_id": mid, "date": int(time.time()), "chat": chat or {"id": user_id, "type": "private"},
                 "from": user, **extra}
 
-    def send_text(self, user_id: int, text: str) -> None:
+    def send_text(self, user_id: int, text: str, chat: dict | None = None) -> None:
         entities = [{"type": "bot_command", "offset": 0, "length": len(text.split()[0])}] if text.startswith("/") else []
-        self._push({"message": self._message(user_id, text=text, entities=entities)})
+        self._push({"message": self._message(user_id, chat, text=text, entities=entities)})
+
+    def added_to_group(self, by_user: int, group_id: int) -> None:
+        user = {"id": by_user, "is_bot": False, "first_name": "Someone"}
+        self._push({"my_chat_member": {
+            "chat": {"id": group_id, "type": "supergroup", "title": "G"}, "from": user, "date": int(time.time()),
+            "old_chat_member": {"status": "left", "user": BOT_USER},
+            "new_chat_member": {"status": "member", "user": BOT_USER}}})
 
     def send_video(self, user_id: int, path: Path, caption: str = "", size: int | None = None) -> None:
         file_id = f"vid{len(self.files) + 1}"

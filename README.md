@@ -23,7 +23,8 @@ docker compose run --rm reels doctor
 ## הבוט
 
 1. יוצרים בוט אצל [@BotFather](https://t.me/BotFather) ומעתיקים את הטוקן ל-`TELEGRAM_BOT_TOKEN`.
-2. את ה-user id המספרי שלך מקבלים מ-[@userinfobot](https://t.me/userinfobot) ושמים ב-`TELEGRAM_ALLOWED_USER_ID`. רק המשתמש הזה יכול להשתמש בבוט.
+2. את ה-user id המספרי שלך מקבלים מ-[@userinfobot](https://t.me/userinfobot) ושמים ב-`TELEGRAM_ALLOWED_USER_ID`. צריך מספר אחד בדיוק, אחרת הבוט לא יעלה. הבוט עונה רק למשתמש הזה, ורק בצ'אט פרטי. לכל אחד אחר הוא לא עונה בכלל, ואם מוסיפים אותו לקבוצה הוא יוצא ממנה מיד.
+   * מומלץ גם: ב-@BotFather, להריץ `/setjoingroups`, לבחור את הבוט וללחוץ Disable, כדי שבכלל לא יהיה אפשר להוסיף אותו לקבוצות.
 3. מפעילים:
 
 </div>

@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyParameters, Update
+from telegram.constants import ChatType
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import (Application, ApplicationBuilder, ApplicationHandlerStop, CallbackQueryHandler,
                           CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters)
@@ -272,7 +273,16 @@ def schedule(app: Application, job_id: str, when: datetime) -> None:
 
 # ------------------------------------------------------------------------------- handlers
 async def only_owner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user = update.effective_user
+    """Runs before every handler. Only the owner, only in a private chat; everything else is dropped
+    without a reply (strangers do not even learn the bot works). Added to a group or channel → leave it."""
+    chat, user = update.effective_chat, update.effective_user
+    if chat is not None and chat.type != ChatType.PRIVATE:
+        log.warning("ignored update from %s chat %s; leaving it", chat.type, chat.id)
+        try:
+            await context.bot.leave_chat(chat.id)
+        except TelegramError:
+            pass
+        raise ApplicationHandlerStop
     if user is None or user.id not in _bs(context).allowed_users:
         log.warning("ignored update from user %s", user.id if user else "?")
         raise ApplicationHandlerStop
@@ -589,4 +599,4 @@ def main() -> None:
     settings = load()
     ps = pipeline_config.load()
     ps.jobs_dir.mkdir(parents=True, exist_ok=True)
-    build_app(settings, ps).run_polling(allowed_updates=["message", "callback_query"], drop_pending_updates=False)
+    build_app(settings, ps).run_polling(allowed_updates=["message", "callback_query", "my_chat_member"], drop_pending_updates=False)

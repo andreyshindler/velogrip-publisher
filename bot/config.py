@@ -31,8 +31,8 @@ def load() -> BotSettings:
         raise SystemExit("TELEGRAM_BOT_TOKEN is missing in .env")
     users = frozenset(int(u) for u in os.environ.get("TELEGRAM_ALLOWED_USER_ID", "").replace(",", " ").split()
                       if u.strip().lstrip("-").isdigit())
-    if not users:
-        raise SystemExit("TELEGRAM_ALLOWED_USER_ID is missing in .env (your numeric Telegram user id)")
+    if len(users) != 1:   # one owner, by design: nobody else can use the bot
+        raise SystemExit("TELEGRAM_ALLOWED_USER_ID must be exactly one numeric Telegram user id (yours)")
     api_url = os.environ.get("TELEGRAM_API_URL", "").strip().rstrip("/")
     return BotSettings(
         token=token,
