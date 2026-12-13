@@ -180,22 +180,38 @@ def contact_sheet(src: Path, out: Path, duration: float, max_frames: int = 30, c
     return interval
 
 
-def _frame_filter(framing: str, focus: float, tag: str = "") -> str:
+def _frame_filter(framing: str, focus: float, tag: str = "", source: tuple[int, int] | None = None) -> str:
     """Filter chain that turns any input into 1080x1920. framing: 'crop' (fill, cut sides) or 'fit' (blurred bg).
-    tag keeps the internal pad labels unique when the chain is used once per segment."""
+    tag keeps the internal pad labels unique when the chain is used once per segment. source = (width, height)
+    of the footage: when the picture has to be enlarged, it is sharpened a little."""
     focus = min(1.0, max(0.0, focus))
     if framing == "fit":
         return (f"split=2[bg{tag}][fg{tag}];"
                 f"[bg{tag}]scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,crop={WIDTH}:{HEIGHT},"
                 f"boxblur=24:4,eq=brightness=-0.08[bgb{tag}];"
-                f"[fg{tag}]scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease[fgs{tag}];"
+                f"[fg{tag}]scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease:flags=lanczos[fgs{tag}];"
                 f"[bgb{tag}][fgs{tag}]overlay=(W-w)/2:(H-h)/2")
-    return (f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
-            f"crop={WIDTH}:{HEIGHT}:x=(iw-{WIDTH})*{focus:.3f}:y=(ih-{HEIGHT})/2")
+    # Cut the 9:16 window out of the original pixels first, then scale it once (lanczos): sharper than
+    # scaling the whole frame up and cropping, and much less work for the CPU.
+    chain = (f"crop='min(iw,ih*{WIDTH}/{HEIGHT})':'min(ih,iw*{HEIGHT}/{WIDTH})'"
+             f":x='(iw-ow)*{focus:.3f}':y='(ih-oh)/2',"
+             f"scale={WIDTH}:{HEIGHT}:flags=lanczos")
+    if source and _crop_upscale(*source) > 1.15:
+        chain += ",unsharp=5:5:0.6:5:5:0.0"
+    return chain
+
+
+def _crop_upscale(width: int, height: int) -> float:
+    """How much the 9:16 window cut from a width x height picture is enlarged to reach 1080x1920."""
+    if width <= 0 or height <= 0:
+        return 1.0
+    window_h = min(height, width * HEIGHT / WIDTH)
+    return HEIGHT / window_h
 
 
 def cut_and_frame(src: Path, out: Path, segments: Sequence[tuple[float, float]], *, has_audio: bool,
-                  framing: str = "crop", focus: float = 0.5, progress: Fraction | None = None) -> float:
+                  framing: str = "crop", focus: float = 0.5, progress: Fraction | None = None,
+                  source: tuple[int, int] | None = None) -> float:
     """Cut the segments out of the source, join them, frame to 1080x1920@30. Returns the output length."""
     if not segments:
         raise PipelineError("no segments to cut")
@@ -205,7 +221,7 @@ def cut_and_frame(src: Path, out: Path, segments: Sequence[tuple[float, float]],
     for i, (start, end) in enumerate(segments):
         length = end - start
         parts.append(f"[0:v]trim=start={start:.3f}:end={end:.3f},setpts=PTS-STARTPTS,"
-                     f"{_frame_filter(framing, focus, tag=str(i))},"
+                     f"{_frame_filter(framing, focus, tag=str(i), source=source)},"
                      f"fps={FPS},setsar=1,format=yuv420p[v{i}]")
         if has_audio:
             parts.append(f"[0:a]atrim=start={start:.3f}:end={end:.3f},asetpts=PTS-STARTPTS,"

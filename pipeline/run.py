@@ -105,7 +105,7 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
     src = job.file(meta["source"])
     duration = media.cut_and_frame(src, job.file("edit.mp4"), [(s.start, s.end) for s in plan.segments],
                                    has_audio=info.has_audio, framing=plan.framing, focus=plan.crop_focus,
-                                   progress=_within(progress, "cut"))
+                                   progress=_within(progress, "cut"), source=(info.width, info.height))
     project = job.file("hf")
     compose.write_project(project, plan=plan, words=words, edit_mp4=job.file("edit.mp4"), duration=duration,
                           vendor_dir=settings.vendor_dir, assets_dir=settings.assets_dir, brand=settings.brand,
