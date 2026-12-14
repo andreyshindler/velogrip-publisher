@@ -130,11 +130,11 @@ class BotCase(unittest.IsolatedAsyncioTestCase):
     async def said(self, part, after=0):
         return await asyncio.to_thread(self.fake.wait_for, lambda m, f, _: part in (f.get("text") or ""), 10, after)
 
-    def make_draft(self, message_id=500):
+    def make_draft(self, message_id=500, instruction=""):
         from bot.state import DRAFT, JobState
         from pipeline.jobs import Job
         job = Job.create(self.jobs)
-        JobState(job.id, OWNER, status=DRAFT, draft_message_id=message_id).save(self.jobs)
+        JobState(job.id, OWNER, status=DRAFT, draft_message_id=message_id, instruction=instruction).save(self.jobs)
         return job
 
 
@@ -351,6 +351,60 @@ class MusicMenu(BotCase):
         self.fake.send_text(OWNER, "/music")
         _, (_, fields, _) = await self.said("ספריית המוזיקה", after=before)
         self.assertTrue(any("pixabay.com/music/search/epic/" in b.get("url", "") for b in self.buttons(fields)))
+
+
+class WhichDraft(BotCase):
+    """A track sent without a reply: buttons for each open draft, the next reel, the library, or drop it."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.first = self.make_draft(800, "ריל קפיצות")
+        self.second = self.make_draft(801, "ריל פניות בסינגל")
+
+    async def sent_track(self):
+        self.fake.send_audio(OWNER, self.song, title="Flow")
+        _, (_, fields, _) = await self.said("לאיזו טיוטה")
+        markup = json.loads(fields["reply_markup"])
+        return fields["_mid"], [b for row in markup["inline_keyboard"] for b in row]
+
+    async def test_buttons_name_the_drafts(self):
+        _, buttons = await self.sent_track()
+        labels = [b["text"] for b in buttons]
+        self.assertTrue(any("ריל קפיצות" in t for t in labels), labels)
+        self.assertTrue(any("ריל פניות בסינגל" in t for t in labels), labels)
+        self.assertIn("⏭️ לריל הבא", labels)
+        self.assertIn("📚 לספרייה", labels)
+
+    async def test_pick_a_draft(self):
+        mid, buttons = await self.sent_track()
+        self.fake.press(OWNER, next(b["callback_data"] for b in buttons if "ריל פניות" in b["text"]), mid)
+        await self.said("queued")
+        task = self.started[0]
+        self.assertEqual((task.kind, task.job_id, task.music), ("revise", self.second.id, "uploaded"))
+        self.assertEqual((self.second.path / "music_upload.mp3").read_bytes(), b"ID3 song")
+        self.assertEqual(json.loads((self.second.path / "music_upload.json").read_text())["name"], "Flow")
+        self.assertFalse(list((self.music / "next").glob("next.*")), "moved, not copied")
+        self.assertFalse((self.first.path / "music_upload.mp3").exists())
+
+    async def test_to_the_library(self):
+        mid, buttons = await self.sent_track()
+        self.fake.press(OWNER, next(b["callback_data"] for b in buttons if b["text"] == "📚 לספרייה"), mid)
+        await asyncio.to_thread(self.fake.wait_for, lambda m, f, _: "נשמר בספרייה: Flow" in (f.get("text") or ""), 10)
+        self.assertTrue((self.music / "library" / "Flow.mp3").exists())
+        self.assertEqual(self.started, [])
+
+    async def test_keep_for_next_and_drop(self):
+        mid, buttons = await self.sent_track()
+        self.fake.press(OWNER, next(b["callback_data"] for b in buttons if b["text"] == "⏭️ לריל הבא"), mid)
+        await asyncio.to_thread(self.fake.wait_for, lambda m, f, _: "ייכנס לריל הבא" in (f.get("text") or ""), 10)
+        self.assertTrue((self.music / "next" / "next.mp3").exists())
+        self.fake.press(OWNER, next(b["callback_data"] for b in buttons if b["text"] == "🗑️ לא צריך"), mid)
+        await asyncio.to_thread(self.fake.wait_for, lambda m, f, _: "אין מוזיקה שמחכה" in (f.get("text") or ""), 10)
+        self.assertFalse(list((self.music / "next").glob("next.*")))
+        # a draft button after the track is gone
+        self.fake.press(OWNER, next(b["callback_data"] for b in buttons if "ריל קפיצות" in b["text"]), mid)
+        await asyncio.to_thread(self.fake.wait_for, lambda m, f, _: "אין שיר שמחכה" in (f.get("text") or ""), 10)
+        self.assertEqual(self.started, [])
 
 
 class DraftText(unittest.TestCase):

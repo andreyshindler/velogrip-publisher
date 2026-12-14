@@ -87,6 +87,9 @@ BTN_LISTEN = "▶️ שמע"
 BTN_NO_MUSIC = "🔇 בלי מוזיקה"
 BTN_MY_TRACK = "🎵 השיר ששלחתי"
 BTN_CLOSE = "✖️ סגור"
+BTN_NEXT_REEL = "⏭️ לריל הבא"
+BTN_TO_LIBRARY = "📚 לספרייה"
+BTN_DROP_TRACK = "🗑️ לא צריך"
 BTN_YES = "✅ כן, לפרסם"
 BTN_NO = "↩️ לא"
 
@@ -152,3 +155,7 @@ MUSIC_CHOSEN = "🎵 {name}: מרנדר מחדש עם המוזיקה (העריכ
 MUSIC_CATEGORIES = [("🔥 אנרגטי", "energetic"), ("🎸 רוק", "rock"), ("🎬 אפי", "epic"),
                     ("😌 רגוע", "calm"), ("🎧 היפ-הופ", "hip hop"), ("⚡ אלקטרוני", "electronic"),
                     ("🏔️ הרפתקאות", "adventure")]
+MUSIC_WHERE = "🎵 קיבלתי את \"{name}\". לאיזו טיוטה להוסיף אותו?\n(בלי בחירה הוא ייכנס לריל הבא שתשלח)"
+MUSIC_KEPT_NEXT = "⏭️ \"{name}\" ייכנס לריל הבא שתשלח. ביטול: /music בטל"
+MUSIC_NOTHING_WAITING = "🤔 אין שיר שמחכה (כבר שובץ או בוטל)."
+NO_INSTRUCTION = "בלי הנחיה"

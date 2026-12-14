@@ -638,20 +638,56 @@ def _clear(folder: Path, stem: str) -> None:
         old.unlink(missing_ok=True)
 
 
-def take_next_music(context, job: Job) -> None:
-    """The track the owner sent before this video becomes this reel's music."""
+def _next_track(context) -> tuple[Path | None, str]:
     folder = _music_dir(context) / "next"
     files = [p for p in folder.glob("next.*") if p.suffix.lower() in music_lib.AUDIO_EXTENSIONS] \
         if folder.is_dir() else []
     if not files:
-        return
+        return None, ""
     try:
-        shutil.move(str(files[0]), job.file(f"{pipeline.UPLOAD_STEM}{files[0].suffix.lower()}"))
-        name = folder / "next.json"
-        if name.exists():
-            shutil.move(str(name), job.file(f"{pipeline.UPLOAD_STEM}.json"))
+        name = json.loads((folder / "next.json").read_text(encoding="utf-8")).get("name", "")
+    except (OSError, ValueError):
+        name = ""
+    return files[0], name or files[0].stem
+
+
+def take_next_music(context, job: Job) -> bool:
+    """The track waiting in music/next becomes this job's own track (the next reel, or a draft picked
+    from the buttons under "קיבלתי את השיר")."""
+    track, name = _next_track(context)
+    if track is None:
+        return False
+    try:
+        _clear(job.path, pipeline.UPLOAD_STEM)
+        shutil.move(str(track), job.file(f"{pipeline.UPLOAD_STEM}{track.suffix.lower()}"))
+        job.write_json(f"{pipeline.UPLOAD_STEM}.json", {"name": name})
+        (track.parent / "next.json").unlink(missing_ok=True)
     except OSError as exc:
-        log.warning("could not attach the next-reel music: %s", exc)
+        log.warning("could not attach the waiting music: %s", exc)
+        return False
+    return True
+
+
+def open_drafts(jobs_dir: Path) -> list[JobState]:
+    """Drafts the owner can still change, newest first."""
+    states = [st for st in all_states(jobs_dir) if st.status in (DRAFT, SCHEDULED)]
+    return sorted(states, key=lambda st: st.created, reverse=True)
+
+
+def draft_label(st: JobState, tz) -> str:
+    when = datetime.fromtimestamp(st.created, tz).strftime("%d/%m %H:%M")
+    what = clip(st.instruction or st.caption or texts.NO_INSTRUCTION, 28).replace("\n", " ")
+    mark = "🕒 " if st.status == SCHEDULED else "🎬 "
+    return f"{mark}{when} · {what}"
+
+
+def where_keyboard(drafts: list[JobState], tz) -> InlineKeyboardMarkup:
+    """Under "קיבלתי את השיר": which draft gets it (or the next reel, or the library)."""
+    rows = [[InlineKeyboardButton(draft_label(st, tz), callback_data=f"mt:{st.job_id}")] for st in drafts[:8]]
+    rows.append([InlineKeyboardButton(texts.BTN_NEXT_REEL, callback_data="mk"),
+                 InlineKeyboardButton(texts.BTN_TO_LIBRARY, callback_data="ml")])
+    rows.append([InlineKeyboardButton(texts.BTN_DROP_TRACK, callback_data="mc")])
+    return InlineKeyboardMarkup(rows)
 
 
 def _draft_for(jobs_dir: Path, message_id: int) -> JobState | None:
@@ -749,7 +785,9 @@ async def store_music(context: ContextTypes.DEFAULT_TYPE, msg: Message, caption:
         await enqueue(context.application, task, msg)
     else:
         (folder / "next.json").write_text(json.dumps({"name": title}, ensure_ascii=False), encoding="utf-8")
-        await msg.reply_text(texts.MUSIC_SAVED_NEXT.format(name=title))
+        drafts = open_drafts(jobs_dir)
+        await msg.reply_text(texts.MUSIC_WHERE.format(name=title) if drafts else texts.MUSIC_SAVED_NEXT.format(name=title),
+                             reply_markup=where_keyboard(drafts, _bs(context).timezone))
     return True
 
 
@@ -841,6 +879,27 @@ async def on_music_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                                          filename=track.path.name, read_timeout=120, write_timeout=300)
         return
 
+    if action in ("mk", "ml", "mc"):                     # the waiting track: keep / library / drop
+        track, name = _next_track(context)
+        await query.answer()
+        if track is None:
+            await query.edit_message_text(texts.MUSIC_NOTHING_WAITING)
+            return
+        if action == "mk":
+            await query.edit_message_text(texts.MUSIC_KEPT_NEXT.format(name=name))
+        elif action == "mc":
+            _clear(track.parent, "next")
+            await query.edit_message_text(texts.MUSIC_NEXT_CLEARED)
+        else:
+            lib = root / "library"
+            lib.mkdir(parents=True, exist_ok=True)
+            stem = music_lib.safe_name(name) or "מוזיקה"
+            _clear(lib, stem)
+            shutil.move(str(track), lib / f"{stem}{track.suffix.lower()}")
+            (track.parent / "next.json").unlink(missing_ok=True)
+            await query.edit_message_text(texts.MUSIC_SAVED_LIBRARY.format(name=stem))
+        return
+
     job_id = rest[0] if rest else ""
     jobs_dir = _jobs_dir(context)
     state = JobState.load(jobs_dir, job_id)
@@ -865,6 +924,13 @@ async def on_music_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         choice, label = track.name, track.name
     elif action == "mu":
         choice, label = music_lib.UPLOADED, texts.BTN_MY_TRACK
+    elif action == "mt":                                 # the waiting track → this draft
+        track, label = _next_track(context)
+        if track is None or not take_next_music(context, job):
+            await query.answer()
+            await query.edit_message_text(texts.MUSIC_NOTHING_WAITING)
+            return
+        choice = music_lib.UPLOADED
     elif action == "mn":
         choice, label = "", texts.BTN_NO_MUSIC
     else:
@@ -1041,7 +1107,7 @@ def build_app(settings: BotSettings, ps: pipeline_config.Settings) -> Applicatio
     app.add_handler(CommandHandler("deploy", cmd_deploy))
     app.add_handler(CommandHandler("version", cmd_version))
     app.add_handler(CallbackQueryHandler(on_deploy_button, pattern=r"^deploy:"))
-    app.add_handler(CallbackQueryHandler(on_music_button, pattern=r"^(mus|ms|mp|mn|mu|mx)(:|$)"))
+    app.add_handler(CallbackQueryHandler(on_music_button, pattern=r"^(mus|ms|mp|mn|mu|mx|mt|mk|ml|mc)(:|$)"))
     app.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, on_video))
     app.add_handler(MessageHandler(filters.AUDIO | filters.Document.AUDIO, on_audio))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
