@@ -13,6 +13,21 @@ URL = re.compile(r"^https?://", re.I)
 MAX_BYTES = 2_000_000_000
 
 
+# Sites behind Cloudflare's bot check (Pixabay) let yt-dlp in when it looks like Chrome (curl_cffi).
+IMPERSONATE = ["--impersonate", "chrome", "--extractor-args", "generic:impersonate"]
+_BLOCKED = ("cloudflare", "anti-bot", "impersonat", "http error 403")
+
+
+def _ytdlp(args: list, **kw):
+    """yt-dlp; if the site blocks bots, once more looking like a browser."""
+    try:
+        return run(["yt-dlp", *args], **kw)
+    except PipelineError as exc:
+        if not any(word in str(exc).lower() for word in _BLOCKED):
+            raise
+    return run(["yt-dlp", *IMPERSONATE, *args], **kw)
+
+
 def fetch(source: str, dest_dir: Path, progress: Callable[[float], None] | None = None) -> Path:
     if URL.match(source):
         return _download(source, dest_dir, progress)
@@ -40,7 +55,7 @@ def _download(url: str, dest_dir: Path, progress: Callable[[float], None] | None
             progress(min(1.0, int(done) / int(total)))
         return True
 
-    run(["yt-dlp", "--no-playlist", "--newline", "--restrict-filenames",
+    _ytdlp(["--no-playlist", "--newline", "--restrict-filenames",
          "--progress-template", "download:@yt %(progress.downloaded_bytes)s/%(progress.total_bytes,progress.total_bytes_estimate)s",
          "--max-filesize", str(MAX_BYTES),
          "-f", "bv*[ext=mp4][vcodec^=avc1]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
@@ -60,7 +75,7 @@ def fetch_audio(url: str, dest_dir: Path, stem: str = ".incoming") -> tuple[Path
     Returns (file, title)."""
     for old in dest_dir.glob(f"{stem}.*"):
         old.unlink(missing_ok=True)
-    proc = run(["yt-dlp", "--no-playlist", "--no-progress", "--restrict-filenames",
+    proc = _ytdlp(["--no-playlist", "--no-progress", "--restrict-filenames",
                 "-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "2",
                 "--max-filesize", "200M", "--match-filter", f"duration <=? {AUDIO_MAX_SECONDS}",
                 "--print", "after_move:title", "-o", str(dest_dir / f"{stem}.%(ext)s"), url], timeout=15 * 60)
