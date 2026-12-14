@@ -254,6 +254,21 @@ class MusicLinks(MusicBot):
         self.assertIn("קישור ההורדה הישיר", text)
         self.assertFalse(list((self.music / "next").glob("next.*")))
 
+    async def test_bare_music_links_are_songs(self):
+        for url in ("https://pixabay.com/music/rock-i-feel-strong-412402/",
+                    "https://cdn.pixabay.com/download/audio/2025/01/01/audio_abc.mp3?filename=x.mp3",
+                    "https://soundcloud.com/artist/track", "https://example.com/files/song.mp3"):
+            before = len(self.fake.calls)
+            self.fake.send_text(OWNER, url)
+            await self.said("תיכנס לריל הבא", after=before)
+        self.assertEqual(len(self.urls), 4)
+        self.assertEqual(self.started, [])
+
+    async def test_bare_video_links_are_reels(self):
+        self.fake.send_text(OWNER, "https://youtu.be/ride")
+        await self.said("queued")
+        self.assertEqual(self.urls, [])
+
     async def test_word_without_link(self):
         self.fake.send_text(OWNER, "מוזיקה")
         await self.said("קישור לשיר")

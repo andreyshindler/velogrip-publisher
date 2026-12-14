@@ -42,6 +42,10 @@ log = logging.getLogger("bot")
 
 URL = re.compile(r"https?://\S+")
 MUSIC_WORD = re.compile(r"^\s*(?:מוזיקה|שיר)\b[\s:,-]*")
+# A bare link to one of these is a song, not footage for a reel
+MUSIC_LINK = re.compile(r"https?://(?:[\w-]+\.)?(?:pixabay\.com/(?:[a-z]{2}/)?(?:music|sound-effects)/|cdn\.pixabay\.com/(?:download/)?audio/"
+                        r"|soundcloud\.com/|on\.soundcloud\.com/|music\.youtube\.com/)"
+                        r"|https?://\S+\.(?:mp3|m4a|wav|flac|ogg|opus|aac)(?:[?#]\S*)?$", re.I)
 LIBRARY_WORD = re.compile(r"^\s*ל?ספרי(?:י)?ה\b[\s:,-]*")
 STYLE_WORD = re.compile(r"^\s*סגנון\b[\s:,-]*")
 JOB_ID = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{6}$")
@@ -528,7 +532,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     link = URL.search(text)
     music_word = MUSIC_WORD.match(text)
-    if LIBRARY_WORD.match(text) or (music_word and (not link or link.start() == music_word.end())):
+    if (LIBRARY_WORD.match(text) or (music_word and (not link or link.start() == music_word.end()))
+            or (link and not STYLE_WORD.match(text) and MUSIC_LINK.match(link.group(0)))):
         # "מוזיקה <link>" is a song; "מוזיקה אנרגטית, ריל קצר <link>" is a reel from a link (below)
         if link:
             await on_music_link(context, msg, text, link.group(0))
