@@ -9,6 +9,7 @@ publishes, and checks a stranger is ignored and a too-big file is refused.
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import os
 import sys
@@ -66,6 +67,26 @@ def scenario(fake: FakeServices, clip: Path, jobs_dir: Path) -> None:
     fake.send_text(OWNER, "כיתוב חדש לבדיקה #mtb")
     said("הכיתוב עודכן", after=mark)
     print("✓ caption edited")
+
+    before = json.loads((jobs_dir / job_id / "plan.json").read_text())
+    mark = len(fake.calls)
+    fake.press(OWNER, btn["subs"], draft2["_mid"])
+    said("הכתוביות של הריל", after=mark)
+    _, (_, rows_msg, _) = fake.wait_for(lambda m, f, _: m == "sendMessage" and
+                                        (f.get("text") or "").startswith("<pre>"), after=mark)
+    rows = html.unescape(rows_msg["text"][len("<pre>"):-len("</pre>")]).splitlines()
+    assert rows, rows_msg
+    rows[0] = " ".join(["VELOGRIP"] + rows[0].split()[1:])
+    fake.send_text(OWNER, "\n".join(rows))
+    i, (_, draft3, _) = fake.wait_for(lambda m, f, _: m == "sendVideo", after=mark, timeout=900)
+    assert "טיוטה 3" in draft3["caption"], draft3["caption"]
+    plan = json.loads((jobs_dir / job_id / "plan.json").read_text())
+    assert plan["caption_lines"][0]["text"].startswith("VELOGRIP"), plan["caption_lines"]
+    assert plan["segments"] == before["segments"], "the text fix must not re-plan the cut"
+    page = (jobs_dir / job_id / "hf" / "index.html").read_text(encoding="utf-8")
+    assert "VELOGRIP" in page
+    draft2, btn = draft3, buttons(draft3)
+    print("✓ caption text fixed → draft 3, same cut, IG caption kept")
 
     mark = len(fake.calls)
     fake.press(OWNER, btn["sch"], draft2["_mid"])

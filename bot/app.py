@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import html
 import json
 import logging
 import re
@@ -75,10 +76,16 @@ class Task:
     music: str | None = None  # revise: only swap the music ("" none, "uploaded", a library name), no new AI plan
     music_start: float | str | None = None   # revise: only change where the music starts (s or "loudest")
     sources: list[str] = field(default_factory=list)   # new: several clips for one reel
+    captions: list[str] | None = None   # revise: only the caption text, row for row, no new AI plan
 
     @property
     def music_only(self) -> bool:
         return self.music is not None or self.music_start is not None
+
+    @property
+    def quick(self) -> bool:
+        """Same edit with one thing changed by the owner: no AI plan, the IG caption is kept."""
+        return self.music_only or self.captions is not None
 
 
 # ------------------------------------------------------------------------------- helpers
@@ -104,6 +111,7 @@ def draft_keyboard(job_id: str, scheduled: bool = False) -> InlineKeyboardMarkup
         [InlineKeyboardButton(texts.BTN_CAPTION, callback_data=f"cap:{job_id}"),
          InlineKeyboardButton(texts.BTN_REEDIT, callback_data=f"re:{job_id}")],
         [InlineKeyboardButton(texts.BTN_MUSIC, callback_data=f"mus:{job_id}"),
+         InlineKeyboardButton(texts.BTN_SUBS, callback_data=f"subs:{job_id}"),
          InlineKeyboardButton(texts.BTN_DELETE, callback_data=f"del:{job_id}")],
     ])
 
@@ -311,6 +319,10 @@ async def run_task(app: Application, task: Task) -> None:
                         log.warning("low-resolution note not sent: %s", exc)
                 result = await asyncio.to_thread(pipeline.draft, job, ps, instruction=state.instruction,
                                                  progress=progress)
+            elif task.captions is not None:          # same edit, the owner's caption text: no new AI plan
+                plan = pipeline.with_caption_rows(job, ps, task.captions)
+                result = await asyncio.to_thread(pipeline.draft, job, ps, instruction=state.instruction,
+                                                 plan_override=plan, progress=progress)
             elif task.music_only:                    # same edit, other music / part of it: no new AI plan
                 plan = job.read_json("plan.json")
                 if task.music is not None:
@@ -340,12 +352,12 @@ async def run_task(app: Application, task: Task) -> None:
         return
     if task.kind == "revise":
         state.revisions += 1
-    if not task.music_only:                # a music swap keeps the caption, also one the owner edited
+    if not task.quick:                     # a music swap / text fix keeps the caption, also one the owner edited
         state.caption = result.get("caption", "")
     state.status = DRAFT
     state.save(jobs_dir)
     result["made_in"] = clock(time.monotonic() - tracker.started)
-    if not task.music_only:                    # a music swap skips the AI plan: not a usual job
+    if not task.quick:                         # a music swap / text fix skips the AI plan: not a usual job
         Timings().learn(tracker.durations())   # the next progress bar is paced by how long this one took
     await send_draft(app, state, result)
     try:
@@ -772,6 +784,22 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             state.save(jobs_dir)
             await msg.reply_text(texts.CAPTION_SAVED.format(caption=clip(text, 3500)),
                                  reply_markup=draft_keyboard(job_id, state.status == SCHEDULED))
+        elif kind == "subs":
+            rows = [row for row in text.splitlines() if row.strip()]
+            try:
+                pipeline.with_caption_rows(Job.open(jobs_dir, job_id), _ps(context), rows)
+            except ValueError as exc:
+                want = re.search(r"expected (\d+)", str(exc))
+                context.bot_data["awaiting"][msg.chat_id] = pending   # ask again
+                await msg.reply_text(texts.SUBS_COUNT.format(want=want.group(1) if want else "?", got=len(rows)))
+                return
+            if state.status not in (DRAFT, SCHEDULED):
+                await msg.reply_text(texts.BUSY)
+                return
+            cancel_schedule(context.application, job_id)
+            state.status, state.scheduled_at = QUEUED, None
+            state.save(jobs_dir)
+            await enqueue(context.application, Task(job_id, msg.chat_id, "revise", captions=rows), msg)
         elif kind == "feedback":
             cancel_schedule(context.application, job_id)
             state.status, state.scheduled_at = QUEUED, None
@@ -885,6 +913,19 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         awaiting[chat_id] = ("caption", job_id)
         await query.message.reply_text(texts.ASK_CAPTION)
         await context.bot.send_message(chat_id, state.caption or "(ריק)")
+    elif action == "subs":
+        try:
+            rows = pipeline.caption_rows(Job.open(jobs_dir, job_id), _ps(context))
+        except Exception as exc:                          # an old draft without a plan, a broken file
+            log.warning("caption rows for %s: %s", job_id, exc)
+            rows = []
+        if not rows:
+            await query.message.reply_text(texts.SUBS_NONE)
+            return
+        awaiting[chat_id] = ("subs", job_id)
+        await query.message.reply_text(texts.SUBS_ASK.format(n=len(rows)))
+        await context.bot.send_message(chat_id, "<pre>" + html.escape(clip("\n".join(rows), 3800)) + "</pre>",
+                                       parse_mode="HTML")
     elif action == "re":
         awaiting[chat_id] = ("feedback", job_id)
         await query.message.reply_text(texts.ASK_FEEDBACK)

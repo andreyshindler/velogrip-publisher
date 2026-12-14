@@ -9,6 +9,7 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import align
 from .media import HEIGHT, WIDTH, PipelineError
 from .plan import EditPlan
 from .transcribe import Word, to_lines
@@ -29,28 +30,38 @@ class Line:
 
 
 # ------------------------------------------------------------------------------- captions
-def _spread(text: str, start: float, end: float) -> list[TimedWord]:
-    """Corrected caption text has no word timings: spread the span over the words by length."""
-    tokens = text.split()
-    if not tokens:
+def _reel_words(plan: EditPlan, timed: list[tuple[float, float, str]]) -> list[TimedWord]:
+    """Source-timed words of one line → reel time. Words cut out of the reel at the line's ends are
+    dropped; one inside the line (a word the cut skips) shares the time of the word before it."""
+    mapped: list[TimedWord | None] = []
+    for start, end, text in timed:
+        pieces = plan.map_span(start, end)
+        mapped.append(TimedWord(pieces[0][0], pieces[-1][1], text) if pieces else None)
+    keep = [i for i, w in enumerate(mapped) if w is not None]
+    if not keep:
         return []
-    weights = [len(t) + 2 for t in tokens]
-    total, t, out = sum(weights), start, []
-    for tok, w in zip(tokens, weights):
-        d = (end - start) * w / total
-        out.append(TimedWord(round(t, 3), round(t + d, 3), tok))
-        t += d
+    out: list[TimedWord] = []
+    for i in range(keep[0], keep[-1] + 1):
+        w = mapped[i]
+        if w is None:                                   # between two kept words: squeeze in after the last
+            prev = out[-1]
+            mid = round((prev.start + prev.end) / 2, 3)
+            out[-1] = TimedWord(prev.start, mid, prev.text)
+            w = TimedWord(mid, prev.end, timed[i][2])
+        out.append(w)
     return out
 
 
 def caption_lines(plan: EditPlan, words: list[Word], reel_duration: float) -> list[Line]:
+    """Caption lines in reel time. The editor's corrected lines take each word's time from the transcript
+    (`align`), so the highlight follows the voice; without them the transcript words are grouped."""
     lines: list[Line] = []
     if plan.caption_lines is not None:
-        for cl in plan.caption_lines:
-            pieces = plan.map_span(cl.start, cl.end)
-            if pieces:
-                start, end = pieces[0][0], pieces[-1][1]
-                lines.append(Line(start, end, _spread(cl.text, start, end)))
+        used: set[int] = set()
+        for cl in sorted(plan.caption_lines, key=lambda c: c.start):
+            timed = _reel_words(plan, align.timed_line(cl.text, cl.start, cl.end, words, used))
+            if timed:
+                lines.append(Line(timed[0].start, timed[-1].end, timed))
     else:
         reel_words: list[Word] = []
         for w in words:

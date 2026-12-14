@@ -135,6 +135,45 @@ def _info(meta: dict) -> MediaInfo:
     return MediaInfo(**data)
 
 
+def _caption_lines(job: Job, settings: config.Settings) -> tuple[dict, list[dict]]:
+    """The saved plan and its caption lines in the order they appear in the reel (source times). A plan
+    whose captions come straight from the transcript gets them as lines here, so they can be corrected."""
+    data = job.read_json("plan.json")
+    meta = job.read_json("meta.json")
+    plan = plan_mod.from_dict(data, source_duration=_info(meta).duration, max_seconds=settings.max_seconds,
+                              keep_order=bool(meta.get("clips")))
+    if plan.caption_lines is not None:
+        lines = [{"start": c.start, "end": c.end, "text": c.text} for c in plan.caption_lines]
+    elif plan.captions:
+        words = [w for w in transcribe.load(job.file("transcript.json")) if plan.map_span(w.start, w.end)]
+        lines = [{"start": g[0].start, "end": g[-1].end, "text": " ".join(w.text for w in g)}
+                 for g in transcribe.to_lines(words)]
+    else:
+        lines = []
+
+    def reel_start(line: dict) -> float:
+        pieces = plan.map_span(line["start"], line["end"])
+        return pieces[0][0] if pieces else float("inf")
+    lines = [ln for ln in sorted(lines, key=reel_start) if reel_start(ln) != float("inf")]
+    return data, lines
+
+
+def caption_rows(job: Job, settings: config.Settings) -> list[str]:
+    """The reel's caption lines as text, one per row, in reel order (what the owner corrects)."""
+    return [ln["text"] for ln in _caption_lines(job, settings)[1]]
+
+
+def with_caption_rows(job: Job, settings: config.Settings, rows: list[str]) -> dict:
+    """The saved plan with the owner's corrected caption text, row for row ("-" removes a line). The
+    times stay; the words take the time they were said from the transcript when the draft is made."""
+    data, lines = _caption_lines(job, settings)
+    if len(rows) != len(lines):
+        raise ValueError(f"expected {len(lines)} rows, got {len(rows)}")
+    fixed = [dict(ln, text=row.strip()) for ln, row in zip(lines, rows) if row.strip() not in ("", "-")]
+    data = dict(data, caption_lines=fixed, captions=bool(fixed))
+    return data
+
+
 def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedback: str = "",
           music: Path | None = None, max_seconds: float | None = None, plan_override: dict | None = None,
           progress: Progress = _noop) -> dict:

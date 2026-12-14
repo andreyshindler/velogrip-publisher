@@ -160,8 +160,10 @@ def probe(path: Path) -> MediaInfo:
 
 
 def extract_audio(src: Path, wav: Path) -> None:
-    """16 kHz mono PCM, what whisper.cpp expects."""
-    run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", src, "-vn", "-ac", "1", "-ar", "16000",
+    """16 kHz mono PCM, what whisper.cpp expects. When the sound starts a little after the picture (phones
+    often do), silence fills the gap, so word times are video times, like the cut's (`first_pts=0`)."""
+    run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", src, "-vn", "-af", "aresample=async=1:first_pts=0",
+         "-ac", "1", "-ar", "16000",
          "-c:a", "pcm_s16le", wav])
 
 
@@ -173,7 +175,7 @@ def timeline_audio(clips: Sequence[tuple[Path, float, bool]], wav: Path) -> None
     for i, (src, duration, has_audio) in enumerate(clips):
         if has_audio:
             cmd += ["-i", src]
-            parts.append(f"[{i}:a:0]aresample=16000,aformat=channel_layouts=mono,apad,atrim=0:{duration:.3f},"
+            parts.append(f"[{i}:a:0]aresample=16000:async=1:first_pts=0,aformat=channel_layouts=mono,apad,atrim=0:{duration:.3f},"
                          f"asetpts=PTS-STARTPTS[a{i}]")
         else:
             cmd += ["-f", "lavfi", "-t", f"{duration:.3f}", "-i", "anullsrc=channel_layout=mono:sample_rate=16000"]
