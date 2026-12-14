@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from pipeline import config, transcribe
+from pipeline import config, transcribe, vocab
 from pipeline.config import WHISPER_PROMPT
 from pipeline.transcribe import Word, echoes_prompt
 
@@ -29,6 +29,10 @@ class EchoDetection(unittest.TestCase):
 class HintUse(unittest.TestCase):
     def setUp(self):
         self.s = dataclasses.replace(config.load(), whisper_model="/dev/null")   # "exists"
+        self.env = mock.patch.dict(os.environ, {"VOCAB_FILE": "/nonexistent/vocabulary.json"})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.hint = vocab.whisper_hint(WHISPER_PROMPT)
 
     def run_with(self, results, lang="he", settings=None):
         calls = []
@@ -42,12 +46,13 @@ class HintUse(unittest.TestCase):
 
     def test_hint_used_for_hebrew(self):
         words, calls = self.run_with([W("אח סעמק")])
-        self.assertEqual(calls, [WHISPER_PROMPT])
+        self.assertEqual(calls, [self.hint])
+        self.assertTrue(self.hint.startswith(WHISPER_PROMPT[:-1]))        # slang first, then coaching words
         self.assertEqual([w.text for w in words], ["אח", "סעמק"])
 
     def test_recital_falls_back_to_no_hint(self):
         words, calls = self.run_with([W("סעמק, אוף, וואלה. סעמק, אוף, וואלה."), []])
-        self.assertEqual(calls, [WHISPER_PROMPT, ""])
+        self.assertEqual(calls, [self.hint, ""])
         self.assertEqual(words, [])
 
     def test_no_hint_for_other_languages(self):

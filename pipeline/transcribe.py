@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
 
+from . import vocab
 from .config import Settings
 from .media import PipelineError, extract_audio, run
 
@@ -51,7 +52,8 @@ def transcribe(wav: Path, settings: Settings, language: str | None = None,
     if not model.exists():
         raise PipelineError(f"whisper model not found: {model}. Run: docker compose run --rm reels download-models")
     lang = language or settings.language
-    hint = settings.whisper_prompt if lang.startswith("he") else ""   # the hint is Hebrew slang
+    # the hint is Hebrew: slang, coaching words and the words the owner corrected before (vocab)
+    hint = vocab.whisper_hint(settings.whisper_prompt) if lang.startswith("he") else ""
     if not hint:
         return _whisper(wav, settings, lang, "", progress)
     # The hint brings back exclamations and slang whisper otherwise drops or mishears, but on wind noise

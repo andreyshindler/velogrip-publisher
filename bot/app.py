@@ -34,6 +34,7 @@ from pipeline import music as music_lib
 from pipeline import reference
 from pipeline import run as pipeline
 from pipeline import transcribe as transcribe_lib
+from pipeline import vocab as vocab_lib
 from pipeline.jobs import Job
 from pipeline.publish import IGConfig, PublishError, publish_reel
 
@@ -826,7 +827,9 @@ async def handle_text(context: ContextTypes.DEFAULT_TYPE, msg: Message, text: st
         elif kind == "subs":
             rows = [row for row in text.splitlines() if row.strip()]
             try:
-                pipeline.with_caption_rows(Job.open(jobs_dir, job_id), _ps(context), rows)
+                job = Job.open(jobs_dir, job_id)
+                before = pipeline.caption_rows(job, _ps(context))
+                pipeline.with_caption_rows(job, _ps(context), rows)
             except ValueError as exc:
                 want = re.search(r"expected (\d+)", str(exc))
                 context.bot_data["awaiting"][msg.chat_id] = pending   # ask again
@@ -838,6 +841,9 @@ async def handle_text(context: ContextTypes.DEFAULT_TYPE, msg: Message, text: st
             cancel_schedule(context.application, job_id)
             state.status, state.scheduled_at = QUEUED, None
             state.save(jobs_dir)
+            learned = await asyncio.to_thread(vocab_lib.learn, before, rows)   # next time whisper hears them
+            if learned:
+                await msg.reply_text(texts.VOCAB_LEARNED.format(words=", ".join(learned)))
             await enqueue(context.application, Task(job_id, msg.chat_id, "revise", captions=rows), msg)
         elif kind == "feedback":
             cancel_schedule(context.application, job_id)
@@ -1175,6 +1181,26 @@ async def store_music(context: ContextTypes.DEFAULT_TYPE, msg: Message, caption:
         await msg.reply_text((texts.MUSIC_WHERE if drafts else texts.MUSIC_SAVED_NEXT).format(name=title, part=part),
                              reply_markup=where_keyboard(drafts, _bs(context).timezone))
     return True
+
+
+async def cmd_vocab(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/vocab: the words the transcription learned. /vocab <words, comma separated> adds, /vocab מחק <word>."""
+    msg = update.effective_message
+    rest = (msg.text or "").partition(" ")[2].strip()
+    if rest.startswith(("מחק ", "delete ")):
+        word = rest.split(maxsplit=1)[1].strip()
+        removed = await asyncio.to_thread(vocab_lib.remove, word)
+        await msg.reply_text((texts.VOCAB_REMOVED if removed else texts.VOCAB_NOT_FOUND).format(word=word))
+        return
+    if rest:
+        words = [w.strip() for w in re.split(r"[,\n]", rest) if w.strip()]
+        await asyncio.to_thread(vocab_lib.add, words)
+        await msg.reply_text(texts.VOCAB_ADDED.format(words=", ".join(words)))
+        return
+    data = await asyncio.to_thread(vocab_lib.load)
+    fixes = "\n".join(f"• {a} ← {b}" for a, b in data["fixes"][:10]) or "—"
+    await msg.reply_text(texts.VOCAB_LIST.format(words=", ".join(data["words"]) or "—",
+                                                 coaching=", ".join(vocab_lib.COACHING), fixes=fixes))
 
 
 async def cmd_music(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1548,6 +1574,7 @@ async def post_init(app: Application) -> None:
     app.bot_data.update(queue=asyncio.Queue(), busy=None, awaiting={})
     await app.bot.set_my_commands([("help", "איך זה עובד"), ("status", "מה בעבודה ומה מתוזמן"),
                                    ("multi", "ריל אחד מכמה סרטונים"),
+                                   ("vocab", "מילים שהתמלול למד"),
                                    ("style", "ניתוח סגנון של ריל לדוגמה"),
                                    ("music", "ספריית המוזיקה"),
                                    ("cancel", "ביטול הפעולה שמחכה לתשובה"),
@@ -1590,6 +1617,7 @@ def build_app(settings: BotSettings, ps: pipeline_config.Settings) -> Applicatio
     app.add_handler(CallbackQueryHandler(on_music_button, pattern=r"^(mus|ms|mp|mn|mu|mx|mt|mk|ml|mc|mcut|mpt|mprev|mfull)(:|$)"))
     app.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, on_video))
     app.add_handler(CommandHandler("multi", cmd_multi))
+    app.add_handler(CommandHandler("vocab", cmd_vocab))
     app.add_handler(CallbackQueryHandler(on_collect_button, pattern=r"^(mmgo|mmx):"))
     app.add_handler(CallbackQueryHandler(on_loose_button, pattern=r"^fb:"))
     app.add_handler(MessageHandler(filters.AUDIO | filters.Document.AUDIO, on_audio))

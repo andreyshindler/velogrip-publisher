@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 
 from . import plan as plan_mod
+from . import vocab
 from .config import Settings
 from .media import MediaInfo, PipelineError, run
 from .plan import EditPlan, PlanError
@@ -64,7 +65,9 @@ spoken, 2–5 words per line, with source timestamps taken from the transcript. 
 of the clip — "או או", "איי איי איי", "וואו", "יאללה", "אחי", "וואלה", "אוף", and swear words like \
 "סעמק" stay, spelled as said; never drop or tone down a word. Fix only words that are clearly misheard, \
 from context; a short odd word right after an exclamation is often a misheard exclamation or slang \
-(whisper hears "סעמק" as "סעמך", "שמור", "שמר" or "סמר": "אך שמור", "אח שמר" → "אח סעמק").
+(whisper hears "סעמק" as "סעמך", "שמור", "שמר" or "סמר": "אך שמור", "אח שמר" → "אח סעמק"). \
+Most VeloGrip clips are a riding coach explaining technique: a word that makes a coaching sentence odd \
+is probably misheard (e.g. "זה הרבה סיבובים" was really "זה דגש על סיבובים").
 - `original_volume` 0–2 (1 = unchanged).
 - `music`: {music_rule}
 - `music_volume` 0–1.5: the music's level where nobody speaks (0.5 = normal, 0.8 = loud for action-only clips); it is lowered automatically under speech, so explanations stay clear.
@@ -269,6 +272,9 @@ def make_plan(*, job_dir: Path, settings: Settings, instruction: str, info: Medi
     prompt = build_prompt(instruction=instruction, info=info, words=words, interval=interval,
                           max_seconds=max_seconds, previous=previous, feedback=feedback,
                           uploaded_music=uploaded_music, tracks=tracks, clips=clips)
+    note = vocab.editor_note()
+    if note:
+        prompt += "\n\n" + note
     (job_dir / "editor_prompt.md").write_text(prompt, encoding="utf-8")
     last_error = ""
     for attempt in (1, 2):
