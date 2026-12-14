@@ -116,7 +116,9 @@ def _attrs(**kw) -> str:
 
 
 def build_html(plan: EditPlan, lines: list[Line], duration: float, brand: dict, *, has_logo: bool,
-               music: str | None) -> str:
+               music: str | None, overlay: bool = False) -> str:
+    """overlay=True: only the graphics (captions, hook, handle) on a transparent page; the footage and the
+    sound are put under them by ffmpeg (media.composite), which is ~2x faster than Chrome painting video."""
     accent = brand.get("accent", "#FFD400")
     css = CSS % {"w": WIDTH, "h": HEIGHT, "text": brand.get("text", "#FFFFFF"),
                  "stroke": brand.get("stroke", "#000000"), "hook_bg": brand.get("hook_background", accent),
@@ -127,13 +129,15 @@ def build_html(plan: EditPlan, lines: list[Line], duration: float, brand: dict, 
 
     footage = {"id": "footage", "class": "clip", "src": "edit.mp4", "data_start": "0", "data_duration": d,
                "data_track_index": "0"}
-    if plan.original_volume <= 0.01:
+    if overlay:
+        css = css.replace("background: #000;", "background: transparent;")
+    elif plan.original_volume <= 0.01:
         body.append(f"<video {_attrs(**footage)} playsinline muted></video>")
     else:
         body.append(f"<video {_attrs(**footage, data_has_audio='true', data_volume=f'{plan.original_volume:.2f}')}"
                     " playsinline></video>")
 
-    if music:
+    if music and not overlay:
         # level, ducking under speech and fades are already in the track (pipeline/music.py)
         body.append(f"<audio {_attrs(id='music', src=music, data_start='0', data_duration=d, data_track_index='1', data_volume='1')}></audio>")
 
@@ -195,7 +199,8 @@ def _link_or_copy(src: Path, dst: Path) -> None:
 
 
 def write_project(project: Path, *, plan: EditPlan, words: list[Word], edit_mp4: Path, duration: float,
-                  vendor_dir: Path, assets_dir: Path, brand: dict, music: Path | None = None) -> Path:
+                  vendor_dir: Path, assets_dir: Path, brand: dict, music: Path | None = None,
+                  overlay: bool = False) -> Path:
     """Create project/index.html with everything it needs next to it. Returns the index.html path."""
     if project.exists():
         shutil.rmtree(project)
@@ -206,19 +211,20 @@ def write_project(project: Path, *, plan: EditPlan, words: list[Word], edit_mp4:
     shutil.copy2(gsap, project / "gsap.min.js")
     for font in (vendor_dir / "fonts").glob("*.woff2"):
         shutil.copy2(font, project / "fonts" / font.name)
-    _link_or_copy(edit_mp4, project / "edit.mp4")
+    if not overlay:
+        _link_or_copy(edit_mp4, project / "edit.mp4")
 
     logo = assets_dir / brand.get("logo", "logo.png")
     has_logo = logo.is_file()
     if has_logo:
         shutil.copy2(logo, project / "logo.png")
     music_name = None
-    if music:
+    if music and not overlay:
         music_name = "music" + music.suffix.lower()
         shutil.copy2(music, project / music_name)
 
     lines = caption_lines(plan, words, duration)
     index = project / "index.html"
-    index.write_text(build_html(plan, lines, duration, brand, has_logo=has_logo, music=music_name), encoding="utf-8")
+    index.write_text(build_html(plan, lines, duration, brand, has_logo=has_logo, music=music_name, overlay=overlay), encoding="utf-8")
     (project / "meta.json").write_text(json.dumps({"id": "reel", "name": "reel"}), encoding="utf-8")
     return index

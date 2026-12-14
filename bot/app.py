@@ -167,9 +167,17 @@ def part_label(start: float | str) -> str:
     return texts.LOUDEST_LABEL if start == music_lib.LOUDEST else texts.MUSIC_FROM.format(at=at_time(float(start))).strip(" ()")
 
 
+def steps_line(durations: dict[str, float]) -> str:
+    """Where the time went, e.g. "תכנון 1:20 · חיתוך 0:40 · רינדור 2:30" (steps of 5 s or more)."""
+    return " · ".join(f"{texts.STEP_NAMES[s]} {clock(t)}" for s, t in durations.items()
+                      if s in texts.STEP_NAMES and t >= 5)
+
+
 def draft_text(state: JobState, result: dict) -> str:
     rev = f" {state.revisions + 1}" if state.revisions else ""
     made = texts.MADE_IN.format(elapsed=result["made_in"]) if result.get("made_in") else ""
+    if made and result.get("steps"):
+        made += f" ({result['steps']})"
     summary = result.get("summary") or ""
     if result.get("music"):
         part = texts.MUSIC_FROM.format(at=at_time(result["music_from"])) if result.get("music_from", 0) >= 0.5 else ""
@@ -359,6 +367,7 @@ async def run_task(app: Application, task: Task) -> None:
     state.status = DRAFT
     state.save(jobs_dir)
     result["made_in"] = clock(time.monotonic() - tracker.started)
+    result["steps"] = steps_line(tracker.durations())
     if not task.quick:                         # a music swap / text fix skips the AI plan: not a usual job
         Timings().learn(tracker.durations())   # the next progress bar is paced by how long this one took
     await send_draft(app, state, result)

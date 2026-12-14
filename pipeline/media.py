@@ -326,6 +326,40 @@ def cut_pieces(inputs: Sequence[tuple[Path, bool, tuple[int, int] | None]], out:
     return probe(out).duration
 
 
+def composite(edit: Path, frames: Path, out: Path, *, duration: float, footage_volume: float,
+              music: Path | None = None, progress: Fraction | None = None) -> MediaInfo:
+    """The reel: the graphics (transparent PNG frames) over the cut footage, the footage's sound at its
+    volume plus the music bed (already levelled and ducked), encoded once for Instagram (H.264 yuv420p,
+    AAC 48 kHz stereo, moov first)."""
+    first = sorted(frames.glob("*.png"))[0].name
+    pattern = re.sub(r"\d+(?=\.png$)", lambda m: f"%0{len(m.group(0))}d", first)
+    start = int(re.search(r"(\d+)\.png$", first).group(1))
+    cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", edit,
+           "-framerate", "30", "-start_number", str(start), "-i", frames / pattern]
+    graph = ["[0:v][1:v]overlay=0:0:format=auto:eof_action=pass,format=yuv420p[v]"]
+    sounds = []
+    info = probe(edit)
+    if info.has_audio and footage_volume > 0.01:
+        graph.append(f"[0:a]aresample=48000,volume={footage_volume:.3f}[fa]")
+        sounds.append("[fa]")
+    if music is not None:
+        cmd += ["-i", music]
+        graph.append(f"[{2}:a]aresample=48000[ma]")
+        sounds.append("[ma]")
+    if not sounds:                                   # Instagram plays a silent track more reliably than none
+        cmd += ["-f", "lavfi", "-t", f"{duration:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
+        sounds.append(f"[{3 if music is not None else 2}:a]")
+    graph.append("".join(sounds) + (f"amix=inputs={len(sounds)}:normalize=0:duration=first" if len(sounds) > 1
+                                    else "anull") + f",atrim=0:{duration:.3f}[a]")
+    cmd += ["-filter_complex", ";".join(graph), "-map", "[v]", "-map", "[a]", "-t", f"{duration:.3f}",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-profile:v", "high", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart"]
+    if progress is not None:
+        cmd += ["-progress", "pipe:1", "-nostats"]
+    run(cmd + [out], on_line=ffmpeg_progress(duration, progress), timeout=60 * 60)
+    return probe(out)
+
+
 def finalize(rendered: Path, out: Path) -> MediaInfo:
     """Instagram-friendly container: H.264 yuv420p, AAC 48 kHz stereo, moov atom first."""
     info = probe(rendered)

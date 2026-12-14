@@ -50,6 +50,7 @@ class Settings:
     hyperframes_bin: str
     render_workers: str
     render_quality: str
+    render_mode: str      # "overlay": Chrome paints only the graphics, ffmpeg puts them on the footage; "full"
     max_seconds: float
     brand: dict = field(default_factory=dict)
 
@@ -88,6 +89,7 @@ def load() -> Settings:
         hyperframes_bin=_env("HYPERFRAMES_BIN", "hyperframes"),
         render_workers=_env("RENDER_WORKERS", "auto"),
         render_quality=_env("RENDER_QUALITY", "looks"),
+        render_mode=_env("RENDER_MODE", "overlay").strip().lower(),
         max_seconds=_env_float("REEL_MAX_SECONDS", 90.0),
         brand=brand,
     )

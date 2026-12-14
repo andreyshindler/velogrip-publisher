@@ -224,17 +224,28 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
         bed = music_mod.prepare_track(track, job.file("music.m4a"), duration=duration, level=plan.music_volume,
                                       speech=music_mod.speech_spans(speech), start=music_from)
     project = job.file("hf")
+    overlay = settings.render_mode != "full"
     compose.write_project(project, plan=plan, words=words, edit_mp4=job.file("edit.mp4"), duration=duration,
                           vendor_dir=settings.vendor_dir, assets_dir=settings.assets_dir, brand=settings.brand,
-                          music=bed)
+                          music=bed, overlay=overlay)
     errors = render.lint(project, settings)
     if errors:
         log.warning("lint reported %d error(s); rendering anyway", len(errors))
     t_render = time.monotonic()
     progress("render")
-    render.render(project, job.file("rendered.mp4"), settings, _within(progress, "render"))
-    final = media.finalize(job.file("rendered.mp4"), job.file("draft.mp4"))
-    job.file("rendered.mp4").unlink(missing_ok=True)
+    if overlay:      # Chrome paints only the graphics; ffmpeg lays them on the footage and encodes once
+        frames = job.file("overlay")
+        try:
+            render.render_overlay(project, frames, settings, lambda f: progress("render", 0.75 * f))
+            final = media.composite(job.file("edit.mp4"), frames, job.file("draft.mp4"), duration=duration,
+                                    footage_volume=plan.original_volume, music=bed,
+                                    progress=lambda f: progress("render", 0.75 + 0.25 * f))
+        finally:
+            shutil.rmtree(frames, ignore_errors=True)
+    else:
+        render.render(project, job.file("rendered.mp4"), settings, _within(progress, "render"))
+        final = media.finalize(job.file("rendered.mp4"), job.file("draft.mp4"))
+        job.file("rendered.mp4").unlink(missing_ok=True)
 
     summary = {
         "job": job.id,

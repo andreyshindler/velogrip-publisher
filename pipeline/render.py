@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Callable
@@ -49,6 +50,21 @@ def render(project: Path, out: Path, settings: Settings, progress: Callable[[flo
     if not out.exists() or out.stat().st_size == 0:
         raise PipelineError("hyperframes render produced no file")
     return out
+
+
+def render_overlay(project: Path, frames: Path, settings: Settings,
+                   progress: Callable[[float], None] | None = None) -> Path:
+    """The graphics only, as transparent PNG frames (frame_000001.png, ...) for media.composite."""
+    if frames.exists():
+        shutil.rmtree(frames)
+    cmd = [settings.hyperframes_bin, "render", project, "-o", frames, "--format", "png-sequence",
+           "--fps", "30", "--no-browser-gpu"]
+    if settings.render_workers != "auto":
+        cmd += ["-w", settings.render_workers]
+    run(cmd, cwd=project, timeout=60 * 60, env=_env(), on_line=lambda line: _render_line(line, progress))
+    if not frames.is_dir() or not any(frames.glob("*.png")):
+        raise PipelineError("hyperframes render produced no frames")
+    return frames
 
 
 def _render_line(line: str, progress: Callable[[float], None] | None) -> bool:

@@ -165,6 +165,13 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(tr.durations(), {"plan": 30, "cut": 10, "render": 90})
 
 
+class StepsLine(unittest.TestCase):
+    def test_where_the_time_went(self):
+        from bot.app import steps_line
+        self.assertEqual(steps_line({"plan": 80, "cut": 3, "render": 150.4}), "תכנון 1:20 · רינדור 2:30")
+        self.assertEqual(steps_line({}), "")
+
+
 class TimingsTests(unittest.TestCase):
     def test_learns_a_moving_average_and_survives_a_bad_file(self):
         with tempfile.TemporaryDirectory() as tmp:

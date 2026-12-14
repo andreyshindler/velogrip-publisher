@@ -84,6 +84,8 @@ LOOSE_GONE = "🤔 לא מצאתי את ההודעה. כתוב אותה שוב."
 
 DRAFT = "🎬 טיוטה{rev} · {duration:.0f} שניות{made}\n{summary}\n\n📝 הכיתוב לאינסטגרם:\n{caption}"
 MADE_IN = " · ⏱️ הוכנה ב-{elapsed}"
+STEP_NAMES = {"download": "הורדה", "transcribe": "תמלול", "frames": "סריקה", "plan": "תכנון", "cut": "חיתוך",
+              "render": "רינדור"}
 ASK_CAPTION = "✏️ שלח את הכיתוב החדש (הודעה אחת). הכיתוב הנוכחי, להעתקה:"
 CAPTION_SAVED = "✅ הכיתוב עודכן:\n\n{caption}"
 ASK_FEEDBACK = "🔁 מה לשנות? למשל: \"תקצר את ההתחלה\", \"בלי כותרת\", \"כתוביות למעלה\", \"רק את הקפיצה השנייה\""
