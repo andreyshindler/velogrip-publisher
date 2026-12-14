@@ -19,10 +19,10 @@ from .media import run
 
 AUDIO_EXTENSIONS = (".mp3", ".m4a", ".aac", ".wav", ".ogg", ".oga", ".opus", ".flac")
 UPLOADED = "uploaded"            # the plan's name for the track the owner sent for this reel
-DUCK = 0.25                      # music level under speech, relative to its level between sentences (-12 dB)
+DUCK = 0.4                       # music level under speech, relative to its level between sentences (-8 dB)
 RAMP = 0.35                      # seconds to go down before speech and back up after it
 JOIN_GAP = 1.2                   # pauses shorter than this stay ducked (no pumping between words)
-LOUDNESS = -16                   # LUFS the track is normalised to before its volume is applied
+LOUDNESS = -12                   # LUFS the track is normalised to before its volume is applied (×0.5 → about -18)
 
 
 @dataclass

@@ -24,15 +24,15 @@ class Ducking(unittest.TestCase):
     def test_volume_expression(self):
         self.assertEqual(music.volume_expression(0.5, []), "0.500")
         expr = music.volume_expression(0.5, [(1.0, 3.0), (6.0, 6.4)])
-        self.assertTrue(expr.startswith("0.500*(1-0.750*max("), expr)
+        self.assertTrue(expr.startswith("0.500*(1-0.600*max("), expr)
         # evaluate it like ffmpeg would, at a few times
         def at(t):
             env = {"t": t, "clip": lambda x, lo, hi: min(hi, max(lo, x)), "max": max, "min": min}
             return eval(expr, {}, env)
         self.assertAlmostEqual(at(0.0), 0.5)          # music up before anyone speaks
-        self.assertAlmostEqual(at(2.0), 0.125)        # 1/4 under speech
+        self.assertAlmostEqual(at(2.0), 0.2)          # 0.4 of it under speech
         self.assertAlmostEqual(at(4.5), 0.5)          # back up in the pause
-        self.assertGreater(at(0.8), 0.125)            # ramping down before the first word
+        self.assertGreater(at(0.8), 0.2)            # ramping down before the first word
         self.assertLess(at(0.8), 0.5)
 
     def test_safe_name(self):
