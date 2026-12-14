@@ -17,7 +17,7 @@ from .transcribe import Word, as_timed_text
 log = logging.getLogger(__name__)
 
 SCHEMA_EXAMPLE = {
-    "segments": [{"start": 4.2, "end": 9.8}, {"start": 15.0, "end": 21.5}],
+    "segments": [{"start": 4.2, "end": 9.8}, {"start": 15.0, "end": 21.5, "transition": "zoom"}],
     "framing": "crop",
     "crop_focus": 0.5,
     "hook": "ככה עוברים מדרגה",
@@ -51,6 +51,10 @@ timestamp (H:MM:SS.mmm). Open it with the Read tool before deciding anything.
 - `segments`: source-time ranges to keep, in chronological order. Keep the riding action (drops, jumps, \
 berms, technical lines, good form) and any useful explanation; cut setup, walking, standing, dead air. \
 Each segment at least 1s. Never cut in the middle of a spoken word.
+- `transition` (per segment, optional; how that shot starts): "cut" (default — most shots), "zoom" (a quick \
+punch-in, on an action peak: landing, the wheel leaving the lip), "flash" (a short white flash, for the \
+biggest moment or on a music beat), "fade" (from black, for a change of place or time). Professional \
+reels use few effects: at most about one transition per 8–10 s, never two in a row, and none on the first shot.
 - `framing`: portrait source → "crop". Landscape source → "crop" with `crop_focus` (0 = left, 1 = right) \
 placed on the rider, or "fit" (whole frame on a blurred background) when the whole frame matters.
 - `hook`: a punchy on-screen title for the first `hook_seconds`, in Hebrew, at most 6 words; "" for none.
@@ -75,7 +79,8 @@ Reply with ONLY one JSON object (no prose, no code fence), with exactly these ke
 """
 
 SCHEMA_EXAMPLE_CLIPS = {**SCHEMA_EXAMPLE, "segments": [{"start": 41.2, "end": 43.0, "focus": 0.6},
-                                                     {"start": 3.0, "end": 9.5}, {"start": 22.4, "end": 25.1}]}
+                                                     {"start": 3.0, "end": 9.5},
+                                                     {"start": 22.4, "end": 25.1, "transition": "zoom"}]}
 
 
 def multi_brief(brief: str) -> str:
@@ -118,6 +123,10 @@ that has something good and skip what adds nothing; never show the same moment t
 (cut while something moves, not after it stopped) and keep action shots short (about 1.5–4 s); a shot \
 may run longer only while someone explains, and never cut inside a sentence you keep. A segment stays \
 inside one clip (it ends at the clip's end at the latest). Each segment at least 1s.
+- `transition` (per segment, optional; how that shot starts): "cut" (default — most shots), "zoom" (a quick \
+punch-in, on an action peak: landing, the wheel leaving the lip), "flash" (a short white flash, for the \
+biggest moment or on a music beat), "fade" (from black, for a change of place or time). Professional \
+reels use few effects: at most about one transition per 8–10 s, never two in a row, and none on the first shot.
 - `focus` (per segment, optional, 0 = left … 1 = right): where the 9:16 crop sits in a horizontal clip — \
 put it on the rider in that shot. Vertical clips always fill the frame.
 - `framing`: for the horizontal clips: "crop" (with `focus`) or "fit" (whole frame on a blurred \
@@ -197,7 +206,8 @@ PLAN_SCHEMA = {
         "segments": {"type": "array", "minItems": 1, "items": {
             "type": "object", "required": ["start", "end"],
             "properties": {"start": {"type": "number"}, "end": {"type": "number"},
-                           "focus": {"type": "number", "minimum": 0, "maximum": 1}}}},
+                           "focus": {"type": "number", "minimum": 0, "maximum": 1},
+                           "transition": {"enum": ["cut", "zoom", "flash", "fade"]}}}},
         "framing": {"enum": ["crop", "fit"]},
         "crop_focus": {"type": "number", "minimum": 0, "maximum": 1},
         "hook": {"type": "string"},

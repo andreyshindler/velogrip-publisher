@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import re
+import shutil
 import subprocess
 import threading
 from collections import deque
@@ -238,6 +239,22 @@ class Piece:
     end: float
     framing: str = "crop"
     focus: float = 0.5
+    transition: str = "cut"
+
+
+TRANSITIONS = ("cut", "zoom", "flash", "fade")
+
+
+def transition_filter(kind: str) -> str:
+    """How a shot starts (on the 1080x1920@30 picture); the shot keeps its length."""
+    if kind == "zoom":       # punch-in: starts 18 % closer and settles in about 0.35 s
+        return (f",zoompan=z='max(1,1.18-0.018*on)':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2'"
+                f":d=1:s={WIDTH}x{HEIGHT}:fps={FPS}")
+    if kind == "flash":
+        return ",fade=t=in:st=0:d=0.2:color=white"
+    if kind == "fade":
+        return ",fade=t=in:st=0:d=0.3:color=black"
+    return ""
 
 
 def cut_and_frame(src: Path, out: Path, segments: Sequence[tuple[float, float]], *, has_audio: bool,
@@ -251,49 +268,59 @@ def cut_and_frame(src: Path, out: Path, segments: Sequence[tuple[float, float]],
 def cut_pieces(inputs: Sequence[tuple[Path, bool, tuple[int, int] | None]], out: Path, pieces: Sequence[Piece], *,
                progress: Fraction | None = None) -> float:
     """Cut pieces out of one or more inputs (path, has audio, (width, height)), frame each to
-    1080x1920@30, join them in order. A piece from a silent input gets silence. Returns the length."""
+    1080x1920@30, join them in order. A piece from a silent input gets silence. Returns the length.
+
+    Every piece is its own small ffmpeg run that seeks straight to its start, then the pieces are joined
+    without re-encoding the picture. (One filter graph over all pieces kept the decoded frames of every
+    later piece in memory until its turn — gigabytes for a long reel in a new order, and the VPS killed it.)
+    Piece edges are snapped to the 30 fps frame grid of the reel, so picture and sound stay in step."""
     if not pieces:
         raise PipelineError("no segments to cut")
-    any_audio = any(has for _, has, _ in inputs)
-    parts: list[str] = []
-    labels: list[str] = []
-    fade = 0.03
-    for i, pc in enumerate(pieces):
-        _, has_audio, size = inputs[pc.input]
-        length = pc.end - pc.start
-        parts.append(f"[{pc.input}:v]trim=start={pc.start:.3f}:end={pc.end:.3f},setpts=PTS-STARTPTS,"
-                     f"{_frame_filter(pc.framing, pc.focus, tag=str(i), source=size)},"
-                     f"fps={FPS},setsar=1,format=yuv420p[v{i}]")
-        if not any_audio:
-            labels.append(f"[v{i}]")
-            continue
-        if has_audio:
-            parts.append(f"[{pc.input}:a]atrim=start={pc.start:.3f}:end={pc.end:.3f},asetpts=PTS-STARTPTS,"
-                         f"aresample=48000,aformat=channel_layouts=stereo,apad,atrim=0:{length:.3f},"
-                         f"afade=t=in:d={fade},afade=t=out:st={max(0.0, length - fade):.3f}:d={fade}[a{i}]")
-        else:
-            parts.append(f"anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:{length:.3f}[a{i}]")
-        labels.append(f"[v{i}][a{i}]")
-    n = len(pieces)
-    if any_audio:
-        parts.append(f"{''.join(labels)}concat=n={n}:v=1:a=1[v][a]")
-        maps = ["-map", "[v]", "-map", "[a]"]
-    else:
-        parts.append(f"{''.join(labels)}concat=n={n}:v=1:a=0[v]")
-        maps = ["-map", "[v]"]
-
-    cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error"]
-    if progress is not None:
-        cmd += ["-progress", "pipe:1", "-nostats"]
-    for src, _, _ in inputs:
-        cmd += ["-i", src]
-    if not any_audio:  # always ship an audio track; Instagram and the mixer both expect one
-        cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
-        maps += ["-map", f"{len(inputs)}:a", "-shortest"]
-    cmd += ["-filter_complex", ";".join(parts), *maps,
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", out]
-    run(cmd, on_line=ffmpeg_progress(sum(pc.end - pc.start for pc in pieces), progress))
+    work = out.with_name(out.stem + "_pieces")
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    total = sum(pc.end - pc.start for pc in pieces)
+    done, position = 0.0, 0.0
+    names = []
+    try:
+        for i, pc in enumerate(pieces):
+            length = pc.end - pc.start
+            frames = round((position + length) * FPS) - round(position * FPS)
+            position += length
+            if frames < 1:
+                continue
+            seconds = frames / FPS
+            src, has_audio, size = inputs[pc.input]
+            fade = min(0.03, seconds / 4)
+            video = (f"[0:v]{_frame_filter(pc.framing, pc.focus, source=size)},fps={FPS},setsar=1"
+                     f"{transition_filter(pc.transition)},format=yuv420p,tpad=stop_mode=clone:stop=-1[v]")
+            audio_in = "[0:a:0]" if has_audio else "[1:a]"
+            audio = (f"{audio_in}aresample=48000,aformat=sample_fmts=s16:channel_layouts=stereo,apad,"
+                     f"atrim=0:{seconds:.6f},asetpts=PTS-STARTPTS,"
+                     f"afade=t=in:d={fade:.3f},afade=t=out:st={seconds - fade:.6f}:d={fade:.3f}[a]")
+            name = f"p{i:03d}.mov"
+            cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error"]
+            if progress is not None:
+                cmd += ["-progress", "pipe:1", "-nostats"]
+            cmd += ["-ss", f"{pc.start:.3f}", "-i", src]
+            if not has_audio:
+                cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
+            cmd += ["-filter_complex", f"{video};{audio}", "-map", "[v]", "-map", "[a]",
+                    "-frames:v", str(frames), "-t", f"{seconds:.6f}",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p",
+                    "-video_track_timescale", "15360", "-c:a", "pcm_s16le", work / name]
+            report = None if progress is None else (lambda f, d=done, s=seconds: progress(min(1.0, (d + f * s) / total)))
+            run(cmd, on_line=ffmpeg_progress(seconds, report), timeout=30 * 60)
+            done += seconds
+            names.append(name)
+        if not names:
+            raise PipelineError("all segments are shorter than a frame")
+        (work / "list.txt").write_text("".join(f"file '{n}'\n" for n in names), encoding="utf-8")
+        run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", work / "list.txt",
+             "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", out],
+            timeout=30 * 60)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
     return probe(out).duration
 
 

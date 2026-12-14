@@ -555,6 +555,37 @@ async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await enqueue(context.application, Task(job.id, msg.chat_id, "new", source=str(target)), msg)
 
 
+async def revise_with(context, state: JobState, msg: Message, feedback: str) -> None:
+    """Re-edit a draft with the owner's words (as after 🔁)."""
+    if state.status not in (DRAFT, SCHEDULED):
+        await msg.reply_text(texts.BUSY)
+        return
+    jobs_dir = _jobs_dir(context)
+    cancel_schedule(context.application, state.job_id)
+    state.status, state.scheduled_at = QUEUED, None
+    state.save(jobs_dir)
+    await enqueue(context.application, Task(state.job_id, msg.chat_id, "revise", feedback=feedback), msg)
+
+
+async def on_loose_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """"זה תיקון לטיוטה?" → the draft chosen gets the text as feedback."""
+    query = update.callback_query
+    await query.answer()
+    text = context.bot_data.setdefault("loose", {}).pop(query.message.chat_id, None)
+    state = JobState.load(_jobs_dir(context), (query.data or "").partition(":")[2])
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+    except TelegramError:
+        pass
+    if state is None:
+        await query.message.reply_text(texts.GONE)
+        return
+    if not text:
+        await query.message.reply_text(texts.LOOSE_GONE)
+        return
+    await revise_with(context, state, query.message, text)
+
+
 # ------------------------------------------------------------------------------- several clips, one reel
 def _collect(context) -> dict:
     """chat → clips being gathered after "כמה סרטונים" / /multi: {"job_id", "sources"}."""
@@ -766,6 +797,11 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                                  reply_markup=draft_keyboard(job_id, scheduled=True))
         return
 
+    replied = msg.reply_to_message
+    state = _draft_for(jobs_dir, replied.message_id) if replied and not URL.search(text) else None
+    if state is not None:                                # a reply to a draft: what to change in it
+        await revise_with(context, state, msg, text)
+        return
     collecting = _collect(context).get(msg.chat_id)
     if collecting and DONE_WORD.match(text):
         await finish_collect(context, msg.chat_id, msg)
@@ -796,6 +832,13 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await add_note(context, collecting, msg, text)
         return
     if not link:
+        drafts = open_drafts(jobs_dir)
+        if drafts and len(text) >= 4:                    # probably meant for a draft (🔁 not pressed)
+            context.bot_data.setdefault("loose", {})[msg.chat_id] = text
+            tz = _bs(context).timezone
+            await msg.reply_text(texts.LOOSE_WHICH, reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton(draft_label(st, tz), callback_data=f"fb:{st.job_id}")] for st in drafts[:5]]))
+            return
         await msg.reply_text(texts.NOT_VIDEO)
         return
     job = Job.create(jobs_dir)
@@ -1459,6 +1502,7 @@ def build_app(settings: BotSettings, ps: pipeline_config.Settings) -> Applicatio
     app.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, on_video))
     app.add_handler(CommandHandler("multi", cmd_multi))
     app.add_handler(CallbackQueryHandler(on_collect_button, pattern=r"^(mmgo|mmx):"))
+    app.add_handler(CallbackQueryHandler(on_loose_button, pattern=r"^fb:"))
     app.add_handler(MessageHandler(filters.AUDIO | filters.Document.AUDIO, on_audio))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_handler(CallbackQueryHandler(on_button))

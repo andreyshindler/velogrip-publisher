@@ -49,6 +49,13 @@ class OrderedPlan(unittest.TestCase):
         p = self.plan([{"start": 1, "end": 5, "focus": 7}])
         self.assertEqual(p.segments[0].focus, 1.0)
 
+    def test_transitions(self):
+        p = self.plan([{"start": 1, "end": 4}, {"start": 4, "end": 7, "transition": "zoom"},
+                       {"start": 9, "end": 12, "transition": "spin"}], keep_order=False)
+        self.assertEqual([(s.start, s.transition) for s in p.segments], [(1, "cut"), (4, "zoom"), (9, "cut")])
+        p = self.plan([{"start": 1, "end": 4}, {"start": 4, "end": 7, "transition": "flash"}])
+        self.assertEqual(len(p.segments), 2)                  # back to back, but the flash keeps its own shot
+
     def test_fallback_takes_from_every_clip(self):
         words = [Word(12.0, 12.5, "יאללה"), Word(25.0, 25.4, "וואו")]
         p = plan_mod.fallback_clips([(0, 10), (10, 30)], words, 12)
@@ -62,14 +69,14 @@ class CutList(unittest.TestCase):
     def test_pieces_come_from_their_clip(self):
         job = Job.create(Path(self.enterContext(__import__("tempfile").TemporaryDirectory())))
         meta = {"source": None, "clips": CLIPS, "info": info(30, 1080, 1920)}
-        plan = EditPlan(segments=[Segment(25, 28, 0.2), Segment(8, 13)], framing="fit", crop_focus=0.7)
+        plan = EditPlan(segments=[Segment(25, 28, 0.2), Segment(8, 13, None, "flash")], framing="fit", crop_focus=0.7)
         inputs, pieces = pipeline_run.cut_list(job, meta, plan)
         self.assertEqual([(p, a, sz) for p, a, sz in inputs],
                          [(job.file("clip_0.mp4"), True, (1080, 1920)), (job.file("clip_1.mp4"), False, (1920, 1080))])
         self.assertEqual(pieces, [
             media.Piece(1, 15.0, 18.0, "fit", 0.2),            # horizontal clip: the plan's framing, the shot's focus
-            media.Piece(0, 8.0, 10.0, "crop", 0.5),            # vertical clip fills the frame
-            media.Piece(1, 0.0, 3.0, "fit", 0.7),              # the rest of 8–13 is in clip 2
+            media.Piece(0, 8.0, 10.0, "crop", 0.5, "flash"),   # vertical clip fills the frame; the shot's transition
+            media.Piece(1, 0.0, 3.0, "fit", 0.7),              # the rest of 8–13 is in clip 2: no second flash
         ])
 
     def test_single_source_unchanged(self):
@@ -91,6 +98,8 @@ class Brief(unittest.TestCase):
         self.assertNotIn("in chronological order", p)
         self.assertNotIn("contact.jpg`", p)
         self.assertIn('"focus": 0.6', p)
+        self.assertIn('"transition": "zoom"', p)
+        self.assertIn("never two in a row", p)
         self.assertIn("ריל 20 שניות", p)
 
     def test_single_brief_unchanged(self):
@@ -162,6 +171,66 @@ class Gathering(BotCase):
         self.fake.send_text(OWNER, "/cancel")
         await self.said("בוטל, הסרטונים נמחקו")
         self.assertEqual(self.jobs_now(), [])
+
+
+class LooseText(BotCase):
+    """Text without 🔁: a reply to a draft re-edits it; otherwise the bot asks which draft it is for."""
+
+    async def test_reply_to_a_draft(self):
+        job = self.make_draft(600)
+        self.fake.send_text(OWNER, "ריל של 50 שניות עם מוזיקה", reply_to=600)
+        await self.said("queued")
+        task = self.started[0]
+        self.assertEqual((task.kind, task.job_id, task.feedback), ("revise", job.id, "ריל של 50 שניות עם מוזיקה"))
+
+    async def test_which_draft(self):
+        first, second = self.make_draft(601, "קפיצות"), self.make_draft(602, "פניות")
+        self.fake.send_text(OWNER, "ריל של 50 שניות עם מוזיקה")
+        _, (_, fields, _) = await self.said("זה תיקון לטיוטה")
+        buttons = [b for row in json.loads(fields["reply_markup"])["inline_keyboard"] for b in row]
+        self.assertEqual(len(buttons), 2)
+        pick = next(b["callback_data"] for b in buttons if "פניות" in b["text"])
+        self.fake.press(OWNER, pick, fields["_mid"])
+        await self.said("queued")
+        task = self.started[0]
+        self.assertEqual((task.job_id, task.feedback), (second.id, "ריל של 50 שניות עם מוזיקה"))
+
+    async def test_no_drafts(self):
+        self.fake.send_text(OWNER, "ריל של 50 שניות")
+        await self.said("שלח סרטון, לינק לסרטון")
+
+
+@unittest.skipUnless(__import__("shutil").which("ffmpeg"), "needs ffmpeg")
+class RealCut(unittest.TestCase):
+    """Pieces in a new order from two files (one without sound): exact length, picture and sound in step."""
+
+    def test_reordered_pieces(self):
+        import subprocess, tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=12", "-f", "lavfi",
+                            "-i", "sine=f=440:d=12", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+                            str(t / "a.mp4")], check=True)
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=360x640:r=60:d=8",
+                            "-c:v", "libx264", "-preset", "ultrafast", str(t / "b.mp4")], check=True)
+            inputs = [(t / "a.mp4", True, (640, 360)), (t / "b.mp4", False, (360, 640))]
+            pieces = [media.Piece(1, 5.0, 6.51), media.Piece(0, 8.0, 10.2, "fit"), media.Piece(0, 1.0, 2.33, "crop", 0.1),
+                      media.Piece(1, 0.5, 1.7)]
+            length = media.cut_pieces(inputs, t / "out.mp4", pieces)
+            expected = sum(p.end - p.start for p in pieces)
+            self.assertAlmostEqual(length, expected, delta=0.04)
+            out = media.probe(t / "out.mp4")
+            self.assertEqual((out.width, out.height, out.fps), (1080, 1920, 30.0))
+            self.assertFalse((t / "out_pieces").exists())
+            # the tone is heard only in the two pieces from a.mp4 (1.5 s in → 1.51 + 2.2 + 1.33 s)
+            levels = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(t / "out.mp4"), "-af",
+                                     "asetnsamples=n=12000:p=0,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level",
+                                     "-f", "null", "-"], capture_output=True, text=True).stderr
+            rms = [float(l.split("=")[1]) if "inf" not in l else -999.0 for l in levels.splitlines() if "RMS_level=" in l]
+            per = 12000 / 48000          # each value covers 0.25 s
+            loud = [i * per for i, v in enumerate(rms) if v > -40]
+            self.assertTrue(loud and 1.5 <= loud[0] <= 1.76, loud[:3])
+            self.assertTrue(4.8 <= loud[-1] <= 5.05, loud[-3:])
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ class Segment:
     start: float
     end: float
     focus: float | None = None     # this shot's crop position (0 left … 1 right); None = the plan's crop_focus
+    transition: str = "cut"        # how the shot starts: cut | zoom (punch-in) | flash (white) | fade (from black)
 
     @property
     def length(self) -> float:
@@ -127,8 +128,8 @@ def _in_order(segs: list[Segment]) -> list[Segment]:
         if not free:
             continue
         lo, hi = max(free, key=lambda p: p[1] - p[0])
-        s = Segment(lo, hi, s.focus)
-        if taken and abs(taken[-1].end - s.start) <= 0.05 and taken[-1].focus == s.focus:
+        s = Segment(lo, hi, s.focus, s.transition)
+        if taken and abs(taken[-1].end - s.start) <= 0.05 and taken[-1].focus == s.focus and s.transition == "cut":
             taken[-1].end = s.end
         else:
             taken.append(s)
@@ -153,8 +154,10 @@ def from_dict(data: dict, *, source_duration: float, max_seconds: float, keep_or
         start, end = max(0.0, start), min(source_duration, end)
         focus = item.get("focus") if isinstance(item, dict) else None
         focus = None if focus is None else _num(focus, 0.5, 0.0, 1.0)
+        transition = item.get("transition") if isinstance(item, dict) else None
+        transition = transition if transition in ("zoom", "flash", "fade") else "cut"
         if end - start >= MIN_SEGMENT:
-            segs.append(Segment(round(start, 3), round(end, 3), focus))
+            segs.append(Segment(round(start, 3), round(end, 3), focus, transition))
     if not segs:
         raise PlanError("all segments are outside the video or too short")
 
@@ -164,7 +167,7 @@ def from_dict(data: dict, *, source_duration: float, max_seconds: float, keep_or
         segs.sort(key=lambda s: s.start)    # keep chronological order, merge overlaps
         merged = [segs[0]]
         for s in segs[1:]:
-            if s.start <= merged[-1].end + 0.05:
+            if s.start < merged[-1].end or (s.start <= merged[-1].end + 0.05 and s.transition == "cut"):
                 merged[-1].end = max(merged[-1].end, s.end)
             else:
                 merged.append(s)
@@ -175,7 +178,7 @@ def from_dict(data: dict, *, source_duration: float, max_seconds: float, keep_or
         if room < MIN_SEGMENT:
             break
         if s.length > room:
-            s = Segment(s.start, round(s.start + room, 3), s.focus)
+            s = Segment(s.start, round(s.start + room, 3), s.focus, s.transition)
         trimmed.append(s)
         total += s.length
     if total < MIN_REEL:

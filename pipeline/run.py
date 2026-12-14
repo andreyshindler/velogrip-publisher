@@ -224,7 +224,8 @@ def cut_list(job: Job, meta: dict, plan: EditPlan) -> tuple[list, list[media.Pie
         info = _info(meta)
         inputs = [(job.file(meta["source"]), info.has_audio, (info.width, info.height))]
         return inputs, [media.Piece(0, s.start, s.end, plan.framing,
-                                    plan.crop_focus if s.focus is None else s.focus) for s in plan.segments]
+                                    plan.crop_focus if s.focus is None else s.focus, s.transition)
+                        for s in plan.segments]
     clips = meta["clips"]
     infos = [_info(c) for c in clips]
     inputs = [(job.file(c["file"]), i.has_audio, (i.width, i.height)) for c, i in zip(clips, infos)]
@@ -237,8 +238,10 @@ def cut_list(job: Job, meta: dict, plan: EditPlan) -> tuple[list, list[media.Pie
                 continue
             framing = plan.framing if i.orientation == "landscape" else "crop"
             focus = plan.crop_focus if s.focus is None else s.focus
+            first = a <= s.start + 0.04                  # the transition belongs to the start of the shot
             pieces.append(media.Piece(k, round(a - lo, 3), round(b - lo, 3), framing,
-                                      focus if i.orientation == "landscape" else 0.5))
+                                      focus if i.orientation == "landscape" else 0.5,
+                                      s.transition if first else "cut"))
     return inputs, pieces
 
 
