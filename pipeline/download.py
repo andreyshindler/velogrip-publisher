@@ -50,3 +50,22 @@ def _download(url: str, dest_dir: Path, progress: Callable[[float], None] | None
     if not files:
         raise PipelineError("yt-dlp finished but no video was saved")
     return max(files, key=lambda p: p.stat().st_size)
+
+
+AUDIO_MAX_SECONDS = 15 * 60
+
+
+def fetch_audio(url: str, dest_dir: Path, stem: str = ".incoming") -> tuple[Path, str]:
+    """Only the audio of a link (YouTube, SoundCloud, a direct .mp3 …) as mp3 in dest_dir.
+    Returns (file, title)."""
+    for old in dest_dir.glob(f"{stem}.*"):
+        old.unlink(missing_ok=True)
+    proc = run(["yt-dlp", "--no-playlist", "--no-progress", "--restrict-filenames",
+                "-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "2",
+                "--max-filesize", "200M", "--match-filter", f"duration <=? {AUDIO_MAX_SECONDS}",
+                "--print", "after_move:title", "-o", str(dest_dir / f"{stem}.%(ext)s"), url], timeout=15 * 60)
+    files = [p for p in dest_dir.glob(f"{stem}.*") if p.suffix.lower() == ".mp3"]
+    if not files:
+        raise PipelineError("yt-dlp finished but no audio was saved (too long, or not a song link?)")
+    title = next((line.strip() for line in reversed(proc.stdout.splitlines()) if line.strip()), "")
+    return files[0], title

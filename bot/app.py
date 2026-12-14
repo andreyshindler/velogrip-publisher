@@ -24,6 +24,7 @@ from telegram.ext import (Application, ApplicationBuilder, ApplicationHandlerSto
                           CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters)
 
 from pipeline import config as pipeline_config
+from pipeline import download as pipeline_download
 from pipeline import media
 from pipeline import music as music_lib
 from pipeline import reference
@@ -40,6 +41,7 @@ from .timeparse import ScheduleError, describe, parse_when
 log = logging.getLogger("bot")
 
 URL = re.compile(r"https?://\S+")
+MUSIC_WORD = re.compile(r"^\s*(?:מוזיקה|שיר)\b[\s:,-]*")
 LIBRARY_WORD = re.compile(r"^\s*ל?ספרי(?:י)?ה\b[\s:,-]*")
 STYLE_WORD = re.compile(r"^\s*סגנון\b[\s:,-]*")
 JOB_ID = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{6}$")
@@ -525,6 +527,14 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     link = URL.search(text)
+    music_word = MUSIC_WORD.match(text)
+    if LIBRARY_WORD.match(text) or (music_word and (not link or link.start() == music_word.end())):
+        # "מוזיקה <link>" is a song; "מוזיקה אנרגטית, ריל קצר <link>" is a reel from a link (below)
+        if link:
+            await on_music_link(context, msg, text, link.group(0))
+        else:
+            await msg.reply_text(texts.MUSIC_NEED_LINK)
+        return
     if STYLE_WORD.match(text):
         if link:
             await enqueue_style(context, msg, link.group(0))
@@ -641,38 +651,77 @@ async def on_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if (audio.file_size or 0) > limit * 1_000_000:
         await msg.reply_text(texts.TOO_BIG.format(limit=limit))
         return
-    caption = (msg.caption or "").strip()
     ext = _audio_ext(audio)
+
+    async def fetch(folder: Path) -> tuple[Path, str]:
+        tmp = folder / f".incoming{ext}"
+        await fetch_telegram_file(context, audio.file_id, tmp)
+        return tmp, _audio_title(audio)
+    await store_music(context, msg, (msg.caption or "").strip(), fetch)
+
+
+async def on_music_link(context: ContextTypes.DEFAULT_TYPE, msg: Message, text: str, url: str) -> None:
+    """"מוזיקה <link>" / "ספרייה <name> <link>": the server downloads only the audio, then as for a file."""
+    status = await msg.reply_text(texts.MUSIC_DOWNLOADING)
+
+    async def fetch(folder: Path) -> tuple[Path, str]:
+        return await asyncio.to_thread(pipeline_download.fetch_audio, url, folder)
+    words = MUSIC_WORD.match(text)
+    rest = text[words.end():] if words else text
+    ok = await store_music(context, msg, rest.replace(url, " ").strip(), fetch, link=url)
+    if ok:
+        try:
+            await status.delete()
+        except TelegramError:
+            pass
+
+
+async def store_music(context: ContextTypes.DEFAULT_TYPE, msg: Message, caption: str, fetch,
+                      link: str = "") -> bool:
+    """Where a track goes: the library (caption "ספרייה <name>"), the draft the message replies to
+    (re-edited with it), or the next reel. A reel's track lives in its job folder and goes with it."""
     jobs_dir = _jobs_dir(context)
     library = LIBRARY_WORD.match(caption)
     replied = msg.reply_to_message
     state = _draft_for(jobs_dir, replied.message_id) if replied and not library else None
     if replied and not library and state is None:
         await msg.reply_text(texts.MUSIC_NOT_A_DRAFT)
-        return
+        return False
     if state is not None and state.status not in (DRAFT, SCHEDULED):
         await msg.reply_text(texts.BUSY)
-        return
+        return False
 
     if library:
-        name = music_lib.safe_name(caption[library.end():] or _audio_title(audio)) or "מוזיקה"
         folder = _music_dir(context) / "library"
-        stem = name
     elif state is not None:
-        folder, stem = jobs_dir / state.job_id, pipeline.UPLOAD_STEM
+        folder = jobs_dir / state.job_id
     else:
-        folder, stem = _music_dir(context) / "next", "next"
+        folder = _music_dir(context) / "next"
     try:
         folder.mkdir(parents=True, exist_ok=True)
-        tmp = folder / f".incoming{ext}"
-        await fetch_telegram_file(context, audio.file_id, tmp)
-        _clear(folder, stem)
-        tmp.replace(folder / f"{stem}{ext}")
+        tmp, title = await fetch(folder)
     except (TelegramError, OSError) as exc:
         await msg.reply_text(texts.DOWNLOAD_FAILED.format(error=exc))
-        return
+        return False
+    except media.PipelineError as exc:
+        hint = texts.MUSIC_LINK_PIXABAY if "pixabay" in link.lower() else ""
+        await msg.reply_text(texts.MUSIC_LINK_FAILED.format(error=clip(str(exc), 600), hint=hint))
+        return False
+    title = title or "מוזיקה"
+    if library:
+        name = music_lib.safe_name(caption[library.end():] or title) or "מוזיקה"
+        stem = name
+    elif state is not None:
+        stem = pipeline.UPLOAD_STEM
+    else:
+        stem = "next"
+    try:
+        _clear(folder, stem)
+        tmp.replace(folder / f"{stem}{tmp.suffix.lower()}")
+    except OSError as exc:
+        await msg.reply_text(texts.DOWNLOAD_FAILED.format(error=exc))
+        return False
 
-    title = _audio_title(audio)
     if library:
         await msg.reply_text(texts.MUSIC_SAVED_LIBRARY.format(name=name))
     elif state is not None:
@@ -680,11 +729,12 @@ async def on_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         cancel_schedule(context.application, state.job_id)
         state.status, state.scheduled_at = QUEUED, None
         state.save(jobs_dir)
-        feedback = caption or texts.MUSIC_FEEDBACK
-        await enqueue(context.application, Task(state.job_id, msg.chat_id, "revise", feedback=feedback), msg)
+        await enqueue(context.application,
+                      Task(state.job_id, msg.chat_id, "revise", feedback=caption or texts.MUSIC_FEEDBACK), msg)
     else:
         (folder / "next.json").write_text(json.dumps({"name": title}, ensure_ascii=False), encoding="utf-8")
         await msg.reply_text(texts.MUSIC_SAVED_NEXT.format(name=title))
+    return True
 
 
 async def cmd_music(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

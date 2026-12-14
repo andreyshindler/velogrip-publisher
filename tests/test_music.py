@@ -193,6 +193,72 @@ class MusicBot(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.started, [], "library uploads start no job")
 
 
+class MusicLinks(MusicBot):
+    """"מוזיקה <link>": the server downloads the song's audio (yt-dlp), then as for a file."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        from pipeline import download
+        from pipeline.media import PipelineError
+        self.urls = []
+        self.error = None
+
+        def fake_fetch_audio(url, dest_dir, stem=".incoming"):
+            self.urls.append(url)
+            if self.error:
+                raise PipelineError(self.error)
+            out = dest_dir / f"{stem}.mp3"
+            out.write_bytes(b"ID3 link")
+            return out, "Epic Ride"
+        self.dl_patch = mock.patch.object(download, "fetch_audio", fake_fetch_audio)
+        self.dl_patch.start()
+
+    async def asyncTearDown(self):
+        self.dl_patch.stop()
+        await super().asyncTearDown()
+
+    async def test_link_for_the_next_reel(self):
+        self.fake.send_text(OWNER, "מוזיקה https://cdn.pixabay.com/download/audio/x.mp3")
+        await self.said("תיכנס לריל הבא")
+        self.assertEqual(self.urls, ["https://cdn.pixabay.com/download/audio/x.mp3"])
+        self.assertEqual((self.music / "next" / "next.mp3").read_bytes(), b"ID3 link")
+        self.assertIn("Epic Ride", (self.music / "next" / "next.json").read_text())
+
+    async def test_link_as_reply_to_a_draft(self):
+        job = self.make_draft(600)
+        self.fake.send_text(OWNER, "שיר: https://youtu.be/abc חזק יותר", reply_to=600)
+        await self.said("queued")
+        task = self.started[0]
+        self.assertEqual((task.kind, task.job_id, task.feedback), ("revise", job.id, "חזק יותר"))
+        self.assertEqual((job.path / "music_upload.mp3").read_bytes(), b"ID3 link")
+
+    async def test_link_into_the_library(self):
+        self.fake.send_text(OWNER, "ספרייה אפי https://soundcloud.com/a/b")
+        await self.said("נשמר בספרייה: אפי")
+        self.assertTrue((self.music / "library" / "אפי.mp3").exists())
+        self.fake.send_text(OWNER, "ספרייה https://soundcloud.com/a/c")     # no name: the song's title
+        await self.said("נשמר בספרייה: Epic Ride")
+
+    async def test_instruction_with_a_video_link_is_a_reel(self):
+        self.fake.send_text(OWNER, "מוזיקה אנרגטית, ריל קצר https://youtu.be/ride")
+        await self.said("queued")
+        self.assertEqual((self.started[0].kind, self.started[0].source), ("new", "https://youtu.be/ride"))
+        self.assertEqual(self.urls, [])
+
+    async def test_failure_explains_pixabay(self):
+        self.error = "yt-dlp failed (exit 1):\nERROR: HTTP Error 403: Forbidden"
+        self.fake.send_text(OWNER, "מוזיקה https://pixabay.com/music/beats-epic-123/")
+        await self.said("לא הצלחתי להוריד את השיר")
+        text = next(t for t in self.fake.bot_texts() if "לא הצלחתי להוריד את השיר" in t)
+        self.assertIn("403", text)
+        self.assertIn("קישור ההורדה הישיר", text)
+        self.assertFalse(list((self.music / "next").glob("next.*")))
+
+    async def test_word_without_link(self):
+        self.fake.send_text(OWNER, "מוזיקה")
+        await self.said("קישור לשיר")
+
+
 class DraftText(unittest.TestCase):
     def test_music_line(self):
         from bot.app import draft_text
