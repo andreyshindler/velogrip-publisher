@@ -74,6 +74,22 @@ Reply with ONLY one JSON object (no prose, no code fence), with exactly these ke
 {schema}
 """
 
+SCHEMA_EXAMPLE_CLIPS = {**SCHEMA_EXAMPLE, "segments": [{"start": 41.2, "end": 43.0, "focus": 0.6},
+                                                     {"start": 3.0, "end": 9.5}, {"start": 22.4, "end": 25.1}]}
+
+
+def multi_brief(brief: str) -> str:
+    """The single-clip brief with the source section and the segment/framing rules for several clips."""
+    head, rest = brief.split("## Source clip", 1)
+    _, rules = rest.split("## Rules", 1)
+    seg_start = rules.index("- `segments`")
+    hook_start = rules.index("- `hook`")
+    rules = rules[:seg_start] + SEGMENTS_CLIPS.replace("{", "{{").replace("}", "}}") + "\n" + rules[hook_start:]
+    rules = rules.replace("with source timestamps taken from the transcript", "with timeline timestamps taken from the transcript")
+    head = head.replace("Turn the source clip into ONE Instagram Reel", "Edit the owner's clips into ONE Instagram Reel")
+    return head + "{clips_section}\n## Rules" + rules
+
+
 REVISION = """
 ## This is a revision
 The owner reviewed the previous draft. Previous plan:
@@ -83,6 +99,40 @@ Owner's feedback: {feedback}
 
 Change what the feedback asks for and keep everything else from the previous plan.
 """
+
+
+SOURCE_CLIPS = """## Source: {n} clips on one timeline
+The owner sent several clips for ONE reel. They are joined back to back into one timeline; every time in \
+this brief and in your reply (segments, caption_lines, transcript) is timeline time.
+{clip_lines}
+- Every clip has its own frame grid (frames labelled "C<n> H:MM:SS.mmm" in timeline time). Open ALL of \
+them with the Read tool before deciding anything.
+- Transcript (timeline timestamps; Hebrew speech recognition makes mistakes, fix them from context):
+{transcript}
+"""
+
+SEGMENTS_CLIPS = """- `segments`: timeline ranges IN THE ORDER THEY PLAY. Edit the clips into one story, like a \
+professional reel editor: open with the most striking 1–3 s of riding (the hook shot), then build \
+(what we are learning → the move → the result or reaction), and end on a strong moment. Use every clip \
+that has something good and skip what adds nothing; never show the same moment twice. Cut on action \
+(cut while something moves, not after it stopped) and keep action shots short (about 1.5–4 s); a shot \
+may run longer only while someone explains, and never cut inside a sentence you keep. A segment stays \
+inside one clip (it ends at the clip's end at the latest). Each segment at least 1s.
+- `focus` (per segment, optional, 0 = left … 1 = right): where the 9:16 crop sits in a horizontal clip — \
+put it on the rider in that shot. Vertical clips always fill the frame.
+- `framing`: for the horizontal clips: "crop" (with `focus`) or "fit" (whole frame on a blurred \
+background) when the whole frame matters. `crop_focus` is the default focus."""
+
+
+def clips_section(clips: list[dict], words: list[Word]) -> str:
+    lines = []
+    for n, c in enumerate(clips, 1):
+        i = c["info"]
+        lo, hi = c["offset"], c["offset"] + i["duration"]
+        lines.append(f"- clip {n}: timeline {lo:.1f}–{hi:.1f}s ({i['duration']:.1f}s), {i['width']}x{i['height']} "
+                     f"({i.get('orientation', '')}), audio: {'yes' if i.get('has_audio') else 'no'}, frames every "
+                     f"{c.get('interval', 1):g}s in `{c.get('sheet', f'contact_{n}.jpg')}`")
+    return SOURCE_CLIPS.format(n=len(clips), clip_lines="\n".join(lines), transcript=as_timed_text(words))
 
 
 def music_rule(uploaded: bool, tracks: list[str]) -> str:
@@ -105,11 +155,19 @@ def music_rule(uploaded: bool, tracks: list[str]) -> str:
 
 def build_prompt(*, instruction: str, info: MediaInfo, words: list[Word], interval: float,
                  max_seconds: float, previous: EditPlan | None = None, feedback: str = "",
-                 uploaded_music: bool = False, tracks: list[str] | None = None) -> str:
+                 uploaded_music: bool = False, tracks: list[str] | None = None,
+                 clips: list[dict] | None = None) -> str:
     revision = ""
     if previous is not None:
         revision = REVISION.format(previous=json.dumps(previous.to_dict(), ensure_ascii=False),
                                    feedback=feedback or "(none)")
+    if clips:
+        return multi_brief(BRIEF).format(
+            instruction=instruction.strip() or "A short, energetic reel of the best riding moments.",
+            clips_section=clips_section(clips, words), max_seconds=max_seconds, revision=revision,
+            music_rule=music_rule(uploaded_music, tracks or []),
+            schema=json.dumps(SCHEMA_EXAMPLE_CLIPS, ensure_ascii=False, indent=1),
+        )
     return BRIEF.format(
         instruction=instruction.strip() or "A short, energetic reel of the best riding moments.",
         duration=info.duration, width=info.width, height=info.height, orientation=info.orientation,
@@ -138,7 +196,8 @@ PLAN_SCHEMA = {
     "properties": {
         "segments": {"type": "array", "minItems": 1, "items": {
             "type": "object", "required": ["start", "end"],
-            "properties": {"start": {"type": "number"}, "end": {"type": "number"}}}},
+            "properties": {"start": {"type": "number"}, "end": {"type": "number"},
+                           "focus": {"type": "number", "minimum": 0, "maximum": 1}}}},
         "framing": {"enum": ["crop", "fit"]},
         "crop_focus": {"type": "number", "minimum": 0, "maximum": 1},
         "hook": {"type": "string"},
@@ -185,16 +244,21 @@ def ask_claude(prompt: str, job_dir: Path, settings: Settings) -> tuple[dict | s
 
 def make_plan(*, job_dir: Path, settings: Settings, instruction: str, info: MediaInfo, words: list[Word],
               interval: float, max_seconds: float, previous: EditPlan | None = None,
-              feedback: str = "", uploaded_music: bool = False, tracks: list[str] | None = None) -> EditPlan:
+              feedback: str = "", uploaded_music: bool = False, tracks: list[str] | None = None,
+              clips: list[dict] | None = None) -> EditPlan:
     if settings.editor != "claude":
         target = previous.duration if previous else min(max_seconds, 30.0)
-        plan = plan_mod.fallback_plan(info.duration, words, target, orientation=info.orientation)
+        if clips:
+            ranges = [(c["offset"], c["offset"] + c["info"]["duration"]) for c in clips]
+            plan = plan_mod.fallback_clips(ranges, words, target)
+        else:
+            plan = plan_mod.fallback_plan(info.duration, words, target, orientation=info.orientation)
         plan.music = "uploaded" if uploaded_music else ""
         return plan
 
     prompt = build_prompt(instruction=instruction, info=info, words=words, interval=interval,
                           max_seconds=max_seconds, previous=previous, feedback=feedback,
-                          uploaded_music=uploaded_music, tracks=tracks)
+                          uploaded_music=uploaded_music, tracks=tracks, clips=clips)
     (job_dir / "editor_prompt.md").write_text(prompt, encoding="utf-8")
     last_error = ""
     for attempt in (1, 2):
@@ -207,7 +271,8 @@ def make_plan(*, job_dir: Path, settings: Settings, instruction: str, info: Medi
                                                               encoding="utf-8")
         try:
             data = reply if isinstance(reply, dict) else extract_json(reply)
-            return plan_mod.from_dict(data, source_duration=info.duration, max_seconds=max_seconds)
+            return plan_mod.from_dict(data, source_duration=info.duration, max_seconds=max_seconds,
+                                      keep_order=bool(clips))
         except (PlanError, json.JSONDecodeError) as exc:
             last_error = str(exc)
             log.warning("editor reply rejected: %s", exc)

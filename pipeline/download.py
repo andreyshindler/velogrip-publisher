@@ -28,15 +28,16 @@ def _ytdlp(args: list, **kw):
     return run(["yt-dlp", *IMPERSONATE, *args], **kw)
 
 
-def fetch(source: str, dest_dir: Path, progress: Callable[[float], None] | None = None) -> Path:
+def fetch(source: str, dest_dir: Path, progress: Callable[[float], None] | None = None,
+          stem: str = "source") -> Path:
     if URL.match(source):
-        return _download(source, dest_dir, progress)
+        return _download(source, dest_dir, progress, stem)
     path = Path(source).expanduser()
     if not path.is_file():
         raise PipelineError(f"file not found: {source}")
     if path.stat().st_size > MAX_BYTES:
         raise PipelineError("the file is larger than 2 GB")
-    target = dest_dir / f"source{path.suffix.lower() or '.mp4'}"
+    target = dest_dir / f"{stem}{path.suffix.lower() or '.mp4'}"
     if path.resolve().parent == dest_dir.resolve():
         path.replace(target)          # already in the job folder (bot upload): just rename
     else:
@@ -44,8 +45,9 @@ def fetch(source: str, dest_dir: Path, progress: Callable[[float], None] | None 
     return target
 
 
-def _download(url: str, dest_dir: Path, progress: Callable[[float], None] | None = None) -> Path:
-    template = str(dest_dir / "source.%(ext)s")
+def _download(url: str, dest_dir: Path, progress: Callable[[float], None] | None = None,
+              stem: str = "source") -> Path:
+    template = str(dest_dir / f"{stem}.%(ext)s")
 
     def on_line(line: str) -> bool:
         if not line.startswith("@yt "):
@@ -61,7 +63,7 @@ def _download(url: str, dest_dir: Path, progress: Callable[[float], None] | None
          "-f", "bv*[ext=mp4][vcodec^=avc1]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
          "--merge-output-format", "mp4",
          "-o", template, url], timeout=30 * 60, on_line=on_line)
-    files = [p for p in dest_dir.glob("source.*") if not p.name.endswith((".part", ".ytdl"))]
+    files = [p for p in dest_dir.glob(f"{stem}.*") if not p.name.endswith((".part", ".ytdl"))]
     if not files:
         raise PipelineError("yt-dlp finished but no video was saved")
     return max(files, key=lambda p: p.stat().st_size)

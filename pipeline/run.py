@@ -74,6 +74,62 @@ def prepare(job: Job, source: str, settings: config.Settings, *, language: str |
     return meta
 
 
+MAX_CLIPS = 10
+SHEET_FRAMES = 36                   # frames over all the contact sheets of a several-clip job
+
+
+def prepare_many(job: Job, sources: list[str], settings: config.Settings, *, language: str | None = None,
+                 progress: Progress = _noop) -> dict:
+    """Several clips for one reel: they become one timeline (clip 1, then clip 2 …) that the editor
+    cuts like a single source; the cut takes each piece from its own file. One transcript, one
+    contact sheet per clip with timeline times."""
+    if not sources:
+        raise PipelineError("no clips")
+    if len(sources) > MAX_CLIPS:
+        raise PipelineError(f"{len(sources)} clips; send at most {MAX_CLIPS}")
+    t0 = time.monotonic()
+    progress("download")
+    clips, offset = [], 0.0
+    for i, source in enumerate(sources):
+        src = download.fetch(source, job.path, lambda f, i=i: progress("download", (i + f) / len(sources)),
+                             stem=f"clip_{i}")
+        info = media.probe(src)
+        clips.append({"file": src.name, "info": info.to_dict(), "offset": round(offset, 3)})
+        offset += info.duration
+    if offset > 15 * 60:
+        raise PipelineError(f"the clips are {offset / 60:.0f} minutes together; send at most 15 minutes")
+    infos = [_info(c) for c in clips]
+
+    if any(i.has_audio for i in infos):
+        progress("transcribe")
+        media.timeline_audio([(job.file(c["file"]), i.duration, i.has_audio) for c, i in zip(clips, infos)],
+                             job.file("audio.wav"))
+        words = transcribe.transcribe(job.file("audio.wav"), settings, language, _within(progress, "transcribe"))
+        job.file("audio.wav").unlink(missing_ok=True)
+    else:
+        words = []
+    transcribe.save(words, job.file("transcript.json"))
+
+    progress("frames")
+    for n, (c, info) in enumerate(zip(clips, infos), 1):
+        budget = max(4, min(30, round(SHEET_FRAMES * info.duration / offset)))
+        c["sheet"] = f"contact_{n}.jpg"
+        c["interval"] = media.contact_sheet(job.file(c["file"]), job.file(c["sheet"]), info.duration, budget,
+                                            offset=c["offset"], tag=f"C{n} ")
+        progress("frames", n / len(clips))
+    first = infos[0]
+    smallest = min(infos, key=lambda i: min(i.width, i.height))
+    combined = MediaInfo(duration=round(offset, 3), width=smallest.width, height=smallest.height, fps=first.fps,
+                         has_audio=any(i.has_audio for i in infos), video_codec=first.video_codec,
+                         pix_fmt=first.pix_fmt, audio_codec=first.audio_codec)
+    meta = {"source": None, "clips": clips, "info": combined.to_dict(),
+            "contact_interval": min(c["interval"] for c in clips),
+            "words": len(words), "prepare_seconds": round(time.monotonic() - t0, 1)}
+    job.write_json("meta.json", meta)
+    log.info("prepared %d clips, %.1fs together, %d words", len(clips), offset, len(words))
+    return meta
+
+
 def _info(meta: dict) -> MediaInfo:
     data = {k: v for k, v in meta["info"].items() if k != "orientation"}
     return MediaInfo(**data)
@@ -91,18 +147,20 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
     uploaded = music if music is not None else uploaded_music(job)
     tracks = [t.name for t in music_mod.library(settings.music_dir)]
     previous = None
+    clips = meta.get("clips") or None                    # several clips on one timeline
     if job.file("plan.json").exists():
         previous = plan_mod.from_dict(job.read_json("plan.json"), source_duration=info.duration,
-                                      max_seconds=max_seconds)
+                                      max_seconds=max_seconds, keep_order=bool(clips))
 
     progress("plan")
     if plan_override is not None:
-        plan = plan_mod.from_dict(plan_override, source_duration=info.duration, max_seconds=max_seconds)
+        plan = plan_mod.from_dict(plan_override, source_duration=info.duration, max_seconds=max_seconds,
+                                  keep_order=bool(clips))
     else:
         plan = editor.make_plan(job_dir=job.path, settings=settings, instruction=instruction, info=info,
                                 words=words, interval=meta["contact_interval"], max_seconds=max_seconds,
                                 previous=previous if feedback else None, feedback=feedback,
-                                uploaded_music=uploaded is not None, tracks=tracks)
+                                uploaded_music=uploaded is not None, tracks=tracks, clips=clips)
     if plan_override is None and previous is not None and plan.music == previous.music and plan.music_start is None:
         plan.music_start = previous.music_start          # a re-edit keeps the chosen part of the same track
     track, track_name = pick_music(plan, uploaded, settings, upload_name(job))
@@ -112,10 +170,8 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
     t_plan = time.monotonic()
 
     progress("cut")
-    src = job.file(meta["source"])
-    duration = media.cut_and_frame(src, job.file("edit.mp4"), [(s.start, s.end) for s in plan.segments],
-                                   has_audio=info.has_audio, framing=plan.framing, focus=plan.crop_focus,
-                                   progress=_within(progress, "cut"), source=(info.width, info.height))
+    inputs, pieces = cut_list(job, meta, plan)
+    duration = media.cut_pieces(inputs, job.file("edit.mp4"), pieces, progress=_within(progress, "cut"))
     bed = None
     music_from = 0.0
     if track:
@@ -158,6 +214,32 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
     }
     job.write_json("draft.json", summary)
     return summary
+
+
+def cut_list(job: Job, meta: dict, plan: EditPlan) -> tuple[list, list[media.Piece]]:
+    """The plan's segments → input files + pieces to cut. With several clips a segment is timeline time:
+    it is taken from the clip it falls in (split where it crosses into the next clip), and a vertical
+    clip always fills the frame while a horizontal one follows the plan's framing and focus."""
+    if not meta.get("clips"):
+        info = _info(meta)
+        inputs = [(job.file(meta["source"]), info.has_audio, (info.width, info.height))]
+        return inputs, [media.Piece(0, s.start, s.end, plan.framing,
+                                    plan.crop_focus if s.focus is None else s.focus) for s in plan.segments]
+    clips = meta["clips"]
+    infos = [_info(c) for c in clips]
+    inputs = [(job.file(c["file"]), i.has_audio, (i.width, i.height)) for c, i in zip(clips, infos)]
+    pieces = []
+    for s in plan.segments:
+        for k, (c, i) in enumerate(zip(clips, infos)):
+            lo = c["offset"]
+            a, b = max(s.start, lo), min(s.end, lo + i.duration)
+            if b - a < 0.04:
+                continue
+            framing = plan.framing if i.orientation == "landscape" else "crop"
+            focus = plan.crop_focus if s.focus is None else s.focus
+            pieces.append(media.Piece(k, round(a - lo, 3), round(b - lo, 3), framing,
+                                      focus if i.orientation == "landscape" else 0.5))
+    return inputs, pieces
 
 
 UPLOAD_STEM = "music_upload"        # the owner's track for this job: jobs/<id>/music_upload.<ext>
@@ -211,7 +293,7 @@ def pick_music(plan: EditPlan, uploaded: Path | None, settings: config.Settings,
 # ------------------------------------------------------------------------------- CLI
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="pipeline.run", description="Turn a riding clip into a captioned reel.")
-    ap.add_argument("source", help="video file or link")
+    ap.add_argument("source", nargs="+", help="video file or link (several: one reel from all of them)")
     ap.add_argument("--prompt", default="", help='instruction, e.g. "ריל של 20 שניות עם כתוביות"')
     ap.add_argument("--out", type=Path, help="where to copy the finished reel (default: jobs/out/<job>.mp4)")
     ap.add_argument("--music", type=Path, help="music file to mix under the footage")
@@ -233,7 +315,10 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         with temporary_job(settings.jobs_dir, keep=args.keep) as job:
-            prepare(job, args.source, settings, language=args.language, transcript=args.transcript)
+            if len(args.source) > 1:
+                prepare_many(job, args.source, settings, language=args.language)
+            else:
+                prepare(job, args.source[0], settings, language=args.language, transcript=args.transcript)
             if args.music and args.music_start:
                 start = args.music_start
                 if ":" in start:

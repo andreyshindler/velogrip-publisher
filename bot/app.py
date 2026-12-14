@@ -14,7 +14,7 @@ import logging
 import re
 import shutil
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
@@ -54,6 +54,9 @@ LIBRARY_WORD = re.compile(r"^\s*ל?ספרי(?:י)?ה\b[\s:,-]*")
 MUSIC_AT = re.compile(r"^\s*(?:(?:מ|מדקה|מהדקה|from)[\s-]*)?(?:(\d{1,2}):([0-5]\d)|(\d{1,4})(?:\s*(?:שניות|שנ'|s|sec))?)\s*$",
                       re.IGNORECASE)
 MUSIC_LOUDEST = re.compile(r"^\s*(?:ה?חלק ה?(?:הכי )?חזק|ה?פזמון|ה?דרופ|loudest|chorus|drop|🔥)\s*$", re.IGNORECASE)
+MULTI_WORD = re.compile(r"^\s*(?:כמה|הרבה|מספר)\s+(?:סרטונים|קליפים|סרטים)\b[\s:,-]*")
+DONE_WORD = re.compile(r"^\s*(?:סיימתי|סיים|זהו|ערוך|תערוך|done)\s*[.!]*\s*$", re.IGNORECASE)
+ALBUM_WAIT = 2.5           # seconds after an album's last video before its job starts
 MUSIC_FROM_TOP = re.compile(r"^\s*(?:מ?ה?התחלה|start|0)\s*$", re.IGNORECASE)
 STYLE_WORD = re.compile(r"^\s*סגנון\b[\s:,-]*")
 JOB_ID = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{6}$")
@@ -71,6 +74,7 @@ class Task:
     status_message_id: int | None = None
     music: str | None = None  # revise: only swap the music ("" none, "uploaded", a library name), no new AI plan
     music_start: float | str | None = None   # revise: only change where the music starts (s or "loudest")
+    sources: list[str] = field(default_factory=list)   # new: several clips for one reel
 
     @property
     def music_only(self) -> bool:
@@ -288,7 +292,10 @@ async def run_task(app: Application, task: Task) -> None:
     try:
         try:
             if task.kind == "new":
-                meta = await asyncio.to_thread(pipeline.prepare, job, task.source, ps, progress=progress)
+                if task.sources:
+                    meta = await asyncio.to_thread(pipeline.prepare_many, job, task.sources, ps, progress=progress)
+                else:
+                    meta = await asyncio.to_thread(pipeline.prepare, job, task.source, ps, progress=progress)
                 warning = low_resolution_warning(meta)
                 if warning:
                     try:
@@ -464,6 +471,9 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     gone = context.bot_data["awaiting"].pop(update.effective_chat.id, None)
+    if drop_collect(context, update.effective_chat.id):
+        await update.effective_message.reply_text(texts.COLLECT_CANCELLED)
+        return
     await update.effective_message.reply_text(texts.CANCELLED if gone else texts.NOTHING_TO_CANCEL)
 
 
@@ -521,6 +531,9 @@ async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await msg.reply_text(texts.TOO_BIG.format(limit=limit))
         return
     style = bool(STYLE_WORD.match(msg.caption or ""))
+    if not style and (msg.chat_id in _collect(context) or msg.media_group_id):
+        await add_clip(context, msg, video)
+        return
     job = Job.create(_jobs_dir(context))
     if not style:
         JobState(job.id, msg.chat_id, instruction=(msg.caption or "").strip()).save(_jobs_dir(context))
@@ -540,6 +553,167 @@ async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     take_next_music(context, job)
     await enqueue(context.application, Task(job.id, msg.chat_id, "new", source=str(target)), msg)
+
+
+# ------------------------------------------------------------------------------- several clips, one reel
+def _collect(context) -> dict:
+    """chat → clips being gathered after "כמה סרטונים" / /multi: {"job_id", "sources"}."""
+    return context.bot_data.setdefault("collect", {})
+
+
+def _albums(context) -> dict:
+    """media_group_id → an album's clips arriving one message at a time."""
+    return context.bot_data.setdefault("albums", {})
+
+
+def collect_keyboard(job_id: str, n: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton(texts.BTN_EDIT_ALL.format(n=n), callback_data=f"mmgo:{job_id}"),
+                                  InlineKeyboardButton(texts.BTN_CANCEL_COLLECT, callback_data=f"mmx:{job_id}")]])
+
+
+async def cmd_multi(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
+    await start_collect(context, msg, " ".join((msg.text or "").split()[1:]))
+
+
+async def start_collect(context, msg: Message, instruction: str) -> None:
+    current = _collect(context).get(msg.chat_id)
+    if current:
+        await msg.reply_text(texts.COLLECT_ALREADY.format(n=len(current["sources"])),
+                             reply_markup=collect_keyboard(current["job_id"], len(current["sources"])))
+        return
+    jobs_dir = _jobs_dir(context)
+    job = Job.create(jobs_dir)
+    JobState(job.id, msg.chat_id, instruction=instruction).save(jobs_dir)
+    _collect(context)[msg.chat_id] = {"job_id": job.id, "sources": []}
+    await msg.reply_text(texts.COLLECT_START, reply_markup=collect_keyboard(job.id, 0))
+
+
+def drop_collect(context, chat_id: int) -> bool:
+    current = _collect(context).pop(chat_id, None)
+    if not current:
+        return False
+    jobs_dir = _jobs_dir(context)
+    if JobState.load(jobs_dir, current["job_id"]):
+        Job.open(jobs_dir, current["job_id"]).cleanup()
+    return True
+
+
+async def add_note(context, group: dict, msg: Message, text: str) -> None:
+    """Text while gathering clips: (more of) the instruction for the reel."""
+    if not text:
+        return
+    jobs_dir = _jobs_dir(context)
+    state = JobState.load(jobs_dir, group["job_id"])
+    if state is None:
+        return
+    state.instruction = f"{state.instruction}\n{text}".strip()
+    state.save(jobs_dir)
+    if group.get("album") is None:
+        await msg.reply_text(texts.COLLECT_NOTE.format(text=clip(state.instruction, 500)),
+                             reply_markup=collect_keyboard(group["job_id"], len(group["sources"])))
+
+
+async def add_clip(context, msg: Message, video, link: str = "", note: str = "") -> None:
+    """One more clip for a several-clip reel: from an album (starts by itself a moment after its last
+    video) or while gathering after "כמה סרטונים" (starts on 🎬 / "סיימתי")."""
+    jobs_dir = _jobs_dir(context)
+    group = _collect(context).get(msg.chat_id)
+    if group is None:                                    # an album outside gathering mode
+        albums = _albums(context)
+        group = albums.get(msg.media_group_id)
+        if group is None:
+            job = Job.create(jobs_dir)
+            JobState(job.id, msg.chat_id).save(jobs_dir)
+            group = {"job_id": job.id, "sources": [], "album": msg.media_group_id, "pending": 0,
+                     "last": time.monotonic(), "first": msg}
+            albums[msg.media_group_id] = group
+            context.application.create_task(_start_album(context.application, msg.media_group_id))
+    if len(group["sources"]) >= pipeline.MAX_CLIPS:
+        if group.get("album") is None:
+            await msg.reply_text(texts.COLLECT_TOO_MANY.format(max=pipeline.MAX_CLIPS),
+                                 reply_markup=collect_keyboard(group["job_id"], len(group["sources"])))
+        return
+    await add_note(context, group, msg, note if link else (msg.caption or "").strip())
+    if link:
+        group["sources"].append(link)
+    else:
+        limit = _bs(context).max_download_mb
+        if (video.file_size or 0) > limit * 1_000_000:
+            await msg.reply_text(texts.TOO_BIG.format(limit=limit))
+            return
+        ext = Path(getattr(video, "file_name", None) or "clip.mp4").suffix.lower() or ".mp4"
+        target = jobs_dir / group["job_id"] / f"upload_{msg.message_id}{ext}"
+        group["pending"] = group.get("pending", 0) + 1
+        try:
+            await fetch_telegram_file(context, video.file_id, target)
+        except (TelegramError, OSError) as exc:
+            too_big = "too big" in str(exc).lower()
+            await msg.reply_text(texts.TOO_BIG.format(limit=limit) if too_big else texts.DOWNLOAD_FAILED.format(error=exc))
+            return
+        finally:
+            group["pending"] -= 1
+            group["last"] = time.monotonic()
+        group["sources"].append(str(target))
+    if group.get("album") is None:
+        n = len(group["sources"])
+        await msg.reply_text(texts.COLLECT_GOT.format(n=n), reply_markup=collect_keyboard(group["job_id"], n))
+
+
+async def _start_album(app: Application, album: str) -> None:
+    albums = app.bot_data.setdefault("albums", {})
+    while True:
+        await asyncio.sleep(0.5)
+        group = albums.get(album)
+        if group is None:
+            return
+        if not group["pending"] and time.monotonic() - group["last"] >= ALBUM_WAIT:
+            break
+    albums.pop(album, None)
+    first: Message = group["first"]
+    if not group["sources"]:
+        Job.open(_jobs_dir(app), group["job_id"]).cleanup()
+        return
+    if len(group["sources"]) > 1:
+        await first.reply_text(texts.ALBUM_GOT.format(n=len(group["sources"])))
+    await start_clips(app, group["job_id"], group["sources"], first)
+
+
+async def finish_collect(context, chat_id: int, reply_to: Message) -> None:
+    group = _collect(context).get(chat_id)
+    if group is None:
+        return
+    if not group["sources"]:
+        await reply_to.reply_text(texts.COLLECT_EMPTY, reply_markup=collect_keyboard(group["job_id"], 0))
+        return
+    _collect(context).pop(chat_id, None)
+    await start_clips(context.application, group["job_id"], group["sources"], reply_to)
+
+
+async def start_clips(app: Application, job_id: str, sources: list[str], reply_to: Message) -> None:
+    jobs_dir = _jobs_dir(app)
+    job = Job.open(jobs_dir, job_id)
+    take_next_music(app, job)
+    task = (Task(job_id, reply_to.chat_id, "new", source=sources[0]) if len(sources) == 1 else
+            Task(job_id, reply_to.chat_id, "new", sources=list(sources)))
+    await enqueue(app, task, reply_to)
+
+
+async def on_collect_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    action, _, job_id = (query.data or "").partition(":")
+    group = _collect(context).get(query.message.chat_id)
+    await query.answer()
+    if group is None or group["job_id"] != job_id:
+        await query.edit_message_reply_markup(reply_markup=None)
+        return
+    if action == "mmx":
+        drop_collect(context, query.message.chat_id)
+        await query.edit_message_text(texts.COLLECT_CANCELLED)
+        return
+    if group["sources"]:
+        await query.edit_message_reply_markup(reply_markup=None)
+    await finish_collect(context, query.message.chat_id, query.message)
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -592,6 +766,13 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                                  reply_markup=draft_keyboard(job_id, scheduled=True))
         return
 
+    collecting = _collect(context).get(msg.chat_id)
+    if collecting and DONE_WORD.match(text):
+        await finish_collect(context, msg.chat_id, msg)
+        return
+    if not collecting and MULTI_WORD.match(text):
+        await start_collect(context, msg, text[MULTI_WORD.match(text).end():].strip())
+        return
     link = URL.search(text)
     music_word = MUSIC_WORD.match(text)
     if (LIBRARY_WORD.match(text) or (music_word and (not link or link.start() == music_word.end()))
@@ -607,6 +788,12 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await enqueue_style(context, msg, link.group(0))
         else:
             await msg.reply_text(texts.STYLE_NEED_LINK)
+        return
+    if collecting:                                       # a link is one more clip; other text is the instruction
+        if link:
+            await add_clip(context, msg, None, link=link.group(0), note=(text[:link.start()] + text[link.end():]).strip())
+        else:
+            await add_note(context, collecting, msg, text)
         return
     if not link:
         await msg.reply_text(texts.NOT_VIDEO)
@@ -1228,6 +1415,7 @@ async def recover(app: Application) -> None:
 async def post_init(app: Application) -> None:
     app.bot_data.update(queue=asyncio.Queue(), busy=None, awaiting={})
     await app.bot.set_my_commands([("help", "איך זה עובד"), ("status", "מה בעבודה ומה מתוזמן"),
+                                   ("multi", "ריל אחד מכמה סרטונים"),
                                    ("style", "ניתוח סגנון של ריל לדוגמה"),
                                    ("music", "ספריית המוזיקה"),
                                    ("cancel", "ביטול הפעולה שמחכה לתשובה"),
@@ -1269,6 +1457,8 @@ def build_app(settings: BotSettings, ps: pipeline_config.Settings) -> Applicatio
     app.add_handler(CallbackQueryHandler(on_deploy_button, pattern=r"^deploy:"))
     app.add_handler(CallbackQueryHandler(on_music_button, pattern=r"^(mus|ms|mp|mn|mu|mx|mt|mk|ml|mc|mcut|mpt|mprev|mfull)(:|$)"))
     app.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, on_video))
+    app.add_handler(CommandHandler("multi", cmd_multi))
+    app.add_handler(CallbackQueryHandler(on_collect_button, pattern=r"^(mmgo|mmx):"))
     app.add_handler(MessageHandler(filters.AUDIO | filters.Document.AUDIO, on_audio))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_handler(CallbackQueryHandler(on_button))

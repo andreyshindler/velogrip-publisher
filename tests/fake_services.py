@@ -100,7 +100,8 @@ class FakeServices:
             "old_chat_member": {"status": "left", "user": BOT_USER},
             "new_chat_member": {"status": "member", "user": BOT_USER}}})
 
-    def send_video(self, user_id: int, path: Path, caption: str = "", size: int | None = None) -> None:
+    def send_video(self, user_id: int, path: Path, caption: str = "", size: int | None = None,
+                   album: str | None = None) -> None:
         file_id = f"vid{len(self.files) + 1}"
         self.files[file_id] = path
         video = {"file_id": file_id, "file_unique_id": file_id + "u", "width": 1080, "height": 1920,
@@ -109,6 +110,8 @@ class FakeServices:
         extra = {"video": video}
         if caption:
             extra["caption"] = caption
+        if album:
+            extra["media_group_id"] = album
         self._push({"message": self._message(user_id, **extra)})
 
     def send_audio(self, user_id: int, path: Path, caption: str = "", reply_to: int | None = None,

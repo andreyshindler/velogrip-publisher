@@ -164,13 +164,34 @@ def extract_audio(src: Path, wav: Path) -> None:
          "-c:a", "pcm_s16le", wav])
 
 
-def contact_sheet(src: Path, out: Path, duration: float, max_frames: int = 30, columns: int = 5) -> float:
-    """A grid of frames with their timestamps, so the editor can see the footage. Returns the interval."""
+def timeline_audio(clips: Sequence[tuple[Path, float, bool]], wav: Path) -> None:
+    """Several clips' sound back to back as one 16 kHz mono WAV, each exactly as long as its video
+    (silence for a clip without sound), so the transcript's times are timeline times."""
+    cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error"]
+    parts = []
+    for i, (src, duration, has_audio) in enumerate(clips):
+        if has_audio:
+            cmd += ["-i", src]
+            parts.append(f"[{i}:a:0]aresample=16000,aformat=channel_layouts=mono,apad,atrim=0:{duration:.3f},"
+                         f"asetpts=PTS-STARTPTS[a{i}]")
+        else:
+            cmd += ["-f", "lavfi", "-t", f"{duration:.3f}", "-i", "anullsrc=channel_layout=mono:sample_rate=16000"]
+            parts.append(f"[{i}:a:0]atrim=0:{duration:.3f},asetpts=PTS-STARTPTS[a{i}]")
+    parts.append("".join(f"[a{i}]" for i in range(len(clips))) + f"concat=n={len(clips)}:v=0:a=1[out]")
+    run(cmd + ["-filter_complex", ";".join(parts), "-map", "[out]", "-ac", "1", "-ar", "16000",
+               "-c:a", "pcm_s16le", wav], timeout=20 * 60)
+
+
+def contact_sheet(src: Path, out: Path, duration: float, max_frames: int = 30, columns: int = 5, *,
+                  offset: float = 0.0, tag: str = "") -> float:
+    """A grid of frames with their timestamps, so the editor can see the footage. Returns the interval.
+    offset is added to the timestamps (a clip's place on a several-clip timeline); tag goes before them."""
     interval = max(1.0, math.ceil(duration / max_frames * 2) / 2)  # 0.5 s steps, at least 1 s
     frames = max(1, min(max_frames, math.floor(duration / interval)))
     rows = math.ceil(frames / columns)
     cell = 360
-    label = (f"drawtext=fontfile={LABEL_FONT}:text='%{{pts\\:hms}}':x=8:y=8:fontsize=26:"
+    stamp = f"%{{pts\\:hms\\:{offset:.3f}}}" if offset else "%{pts\\:hms}"
+    label = (f"drawtext=fontfile={LABEL_FONT}:text='{tag}{stamp}':x=8:y=8:fontsize=26:"
              "fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=6")
     vf = (f"fps=1/{interval},scale={cell}:{cell}:force_original_aspect_ratio=decrease,"
           f"pad={cell}:{cell}:(ow-iw)/2:(oh-ih)/2:color=0x202020,{label},"
@@ -209,29 +230,52 @@ def _crop_upscale(width: int, height: int) -> float:
     return HEIGHT / window_h
 
 
+@dataclass
+class Piece:
+    """One shot of the reel: input file number, its own start/end, and how to frame it."""
+    input: int
+    start: float
+    end: float
+    framing: str = "crop"
+    focus: float = 0.5
+
+
 def cut_and_frame(src: Path, out: Path, segments: Sequence[tuple[float, float]], *, has_audio: bool,
                   framing: str = "crop", focus: float = 0.5, progress: Fraction | None = None,
                   source: tuple[int, int] | None = None) -> float:
-    """Cut the segments out of the source, join them, frame to 1080x1920@30. Returns the output length."""
-    if not segments:
+    """Cut the segments out of one source, join them, frame to 1080x1920@30. Returns the output length."""
+    return cut_pieces([(src, has_audio, source)], out, [Piece(0, a, b, framing, focus) for a, b in segments],
+                      progress=progress)
+
+
+def cut_pieces(inputs: Sequence[tuple[Path, bool, tuple[int, int] | None]], out: Path, pieces: Sequence[Piece], *,
+               progress: Fraction | None = None) -> float:
+    """Cut pieces out of one or more inputs (path, has audio, (width, height)), frame each to
+    1080x1920@30, join them in order. A piece from a silent input gets silence. Returns the length."""
+    if not pieces:
         raise PipelineError("no segments to cut")
+    any_audio = any(has for _, has, _ in inputs)
     parts: list[str] = []
     labels: list[str] = []
     fade = 0.03
-    for i, (start, end) in enumerate(segments):
-        length = end - start
-        parts.append(f"[0:v]trim=start={start:.3f}:end={end:.3f},setpts=PTS-STARTPTS,"
-                     f"{_frame_filter(framing, focus, tag=str(i), source=source)},"
+    for i, pc in enumerate(pieces):
+        _, has_audio, size = inputs[pc.input]
+        length = pc.end - pc.start
+        parts.append(f"[{pc.input}:v]trim=start={pc.start:.3f}:end={pc.end:.3f},setpts=PTS-STARTPTS,"
+                     f"{_frame_filter(pc.framing, pc.focus, tag=str(i), source=size)},"
                      f"fps={FPS},setsar=1,format=yuv420p[v{i}]")
-        if has_audio:
-            parts.append(f"[0:a]atrim=start={start:.3f}:end={end:.3f},asetpts=PTS-STARTPTS,"
-                         f"aresample=48000,aformat=channel_layouts=stereo,"
-                         f"afade=t=in:d={fade},afade=t=out:st={max(0.0, length - fade):.3f}:d={fade}[a{i}]")
-            labels.append(f"[v{i}][a{i}]")
-        else:
+        if not any_audio:
             labels.append(f"[v{i}]")
-    n = len(segments)
-    if has_audio:
+            continue
+        if has_audio:
+            parts.append(f"[{pc.input}:a]atrim=start={pc.start:.3f}:end={pc.end:.3f},asetpts=PTS-STARTPTS,"
+                         f"aresample=48000,aformat=channel_layouts=stereo,apad,atrim=0:{length:.3f},"
+                         f"afade=t=in:d={fade},afade=t=out:st={max(0.0, length - fade):.3f}:d={fade}[a{i}]")
+        else:
+            parts.append(f"anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:{length:.3f}[a{i}]")
+        labels.append(f"[v{i}][a{i}]")
+    n = len(pieces)
+    if any_audio:
         parts.append(f"{''.join(labels)}concat=n={n}:v=1:a=1[v][a]")
         maps = ["-map", "[v]", "-map", "[a]"]
     else:
@@ -241,14 +285,15 @@ def cut_and_frame(src: Path, out: Path, segments: Sequence[tuple[float, float]],
     cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error"]
     if progress is not None:
         cmd += ["-progress", "pipe:1", "-nostats"]
-    cmd += ["-i", src]
-    if not has_audio:  # always ship an audio track; Instagram and the mixer both expect one
+    for src, _, _ in inputs:
+        cmd += ["-i", src]
+    if not any_audio:  # always ship an audio track; Instagram and the mixer both expect one
         cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
-        maps += ["-map", "1:a", "-shortest"]
+        maps += ["-map", f"{len(inputs)}:a", "-shortest"]
     cmd += ["-filter_complex", ";".join(parts), *maps,
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", out]
-    run(cmd, on_line=ffmpeg_progress(sum(end - start for start, end in segments), progress))
+    run(cmd, on_line=ffmpeg_progress(sum(pc.end - pc.start for pc in pieces), progress))
     return probe(out).duration
 
 

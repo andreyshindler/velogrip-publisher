@@ -21,6 +21,7 @@ class PlanError(ValueError):
 class Segment:
     start: float
     end: float
+    focus: float | None = None     # this shot's crop position (0 left … 1 right); None = the plan's crop_focus
 
     @property
     def length(self) -> float:
@@ -109,8 +110,34 @@ def music_start(value: Any) -> float | str | None:
     return round(min(3600.0, max(0.0, v)), 2) if math.isfinite(v) else None
 
 
-def from_dict(data: dict, *, source_duration: float, max_seconds: float) -> EditPlan:
-    """Build and sanitise a plan (from the LLM or from plan.json). Raises PlanError if unusable."""
+def _in_order(segs: list[Segment]) -> list[Segment]:
+    """The editor's order (several clips: the story, not the clock). A segment that overlaps one
+    already taken keeps only its longest free part; back-to-back pieces of the same shot are joined."""
+    taken: list[Segment] = []
+    for s in segs:
+        free = [(s.start, s.end)]
+        for t in taken:
+            nxt = []
+            for lo, hi in free:
+                if hi <= t.start or lo >= t.end:
+                    nxt.append((lo, hi))
+                else:
+                    nxt += [p for p in ((lo, t.start), (t.end, hi)) if p[1] - p[0] >= MIN_SEGMENT]
+            free = nxt
+        if not free:
+            continue
+        lo, hi = max(free, key=lambda p: p[1] - p[0])
+        s = Segment(lo, hi, s.focus)
+        if taken and abs(taken[-1].end - s.start) <= 0.05 and taken[-1].focus == s.focus:
+            taken[-1].end = s.end
+        else:
+            taken.append(s)
+    return taken
+
+
+def from_dict(data: dict, *, source_duration: float, max_seconds: float, keep_order: bool = False) -> EditPlan:
+    """Build and sanitise a plan (from the LLM or from plan.json). Raises PlanError if unusable.
+    keep_order: segments stay in the given order (several clips); otherwise sorted and merged."""
     if not isinstance(data, dict):
         raise PlanError("plan must be a JSON object")
     raw = data.get("segments") or []
@@ -124,18 +151,23 @@ def from_dict(data: dict, *, source_duration: float, max_seconds: float) -> Edit
         except (KeyError, TypeError, ValueError):
             raise PlanError(f"bad segment: {item!r}")
         start, end = max(0.0, start), min(source_duration, end)
+        focus = item.get("focus") if isinstance(item, dict) else None
+        focus = None if focus is None else _num(focus, 0.5, 0.0, 1.0)
         if end - start >= MIN_SEGMENT:
-            segs.append(Segment(round(start, 3), round(end, 3)))
+            segs.append(Segment(round(start, 3), round(end, 3), focus))
     if not segs:
         raise PlanError("all segments are outside the video or too short")
 
-    segs.sort(key=lambda s: s.start)        # keep chronological order, merge overlaps
-    merged = [segs[0]]
-    for s in segs[1:]:
-        if s.start <= merged[-1].end + 0.05:
-            merged[-1].end = max(merged[-1].end, s.end)
-        else:
-            merged.append(s)
+    if keep_order:
+        merged = _in_order(segs)
+    else:
+        segs.sort(key=lambda s: s.start)    # keep chronological order, merge overlaps
+        merged = [segs[0]]
+        for s in segs[1:]:
+            if s.start <= merged[-1].end + 0.05:
+                merged[-1].end = max(merged[-1].end, s.end)
+            else:
+                merged.append(s)
 
     total, trimmed = 0.0, []                # enforce the max length by trimming the tail
     for s in merged:
@@ -143,7 +175,7 @@ def from_dict(data: dict, *, source_duration: float, max_seconds: float) -> Edit
         if room < MIN_SEGMENT:
             break
         if s.length > room:
-            s = Segment(s.start, round(s.start + room, 3))
+            s = Segment(s.start, round(s.start + room, 3), s.focus)
         trimmed.append(s)
         total += s.length
     if total < MIN_REEL:
@@ -204,3 +236,16 @@ def fallback_plan(source_duration: float, words: list[Word], target: float, *,
         framing="crop" if orientation == "portrait" else "fit",
         summary="Automatic cut (no AI editor)",
     )
+
+
+def fallback_clips(ranges: list[tuple[float, float]], words: list[Word], target: float) -> EditPlan:
+    """No LLM, several clips: an equal share of the reel from each clip, where it has the most speech."""
+    share = max(MIN_SEGMENT, target / len(ranges))
+    segs = []
+    for lo, hi in ranges:
+        inner = [Word(w.start - lo, w.end - lo, w.text) for w in words if lo <= w.start < hi]
+        one = fallback_plan(hi - lo, inner, min(share, hi - lo)) if hi - lo >= MIN_SEGMENT else None
+        if one:
+            seg = one.segments[0]
+            segs.append(Segment(round(seg.start + lo, 3), round(seg.end + lo, 3)))
+    return EditPlan(segments=segs, framing="crop", summary="Automatic cut (no AI editor): a piece of every clip")
