@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import compose, config, download, editor, media, render, transcribe
+from . import music as music_mod
 from . import plan as plan_mod
 from .jobs import Job, temporary_job
 from .media import MediaInfo, PipelineError
@@ -86,6 +87,8 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
     info = _info(meta)
     words = transcribe.load(job.file("transcript.json"))
     max_seconds = min(max_seconds or settings.max_seconds, settings.max_seconds)
+    uploaded = music if music is not None else uploaded_music(job)
+    tracks = [t.name for t in music_mod.library(settings.music_dir)]
     previous = None
     if job.file("plan.json").exists():
         previous = plan_mod.from_dict(job.read_json("plan.json"), source_duration=info.duration,
@@ -97,7 +100,11 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
     else:
         plan = editor.make_plan(job_dir=job.path, settings=settings, instruction=instruction, info=info,
                                 words=words, interval=meta["contact_interval"], max_seconds=max_seconds,
-                                previous=previous if feedback else None, feedback=feedback)
+                                previous=previous if feedback else None, feedback=feedback,
+                                uploaded_music=uploaded is not None, tracks=tracks)
+    track, track_name = pick_music(plan, uploaded, settings, upload_name(job))
+    if not track:
+        plan.music = ""
     job.write_json("plan.json", plan.to_dict())
     t_plan = time.monotonic()
 
@@ -106,10 +113,17 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
     duration = media.cut_and_frame(src, job.file("edit.mp4"), [(s.start, s.end) for s in plan.segments],
                                    has_audio=info.has_audio, framing=plan.framing, focus=plan.crop_focus,
                                    progress=_within(progress, "cut"), source=(info.width, info.height))
+    bed = None
+    if track:
+        speech = []
+        if info.has_audio and plan.original_volume > 0.05:   # duck only under speech that is heard
+            speech = [piece for w in words for piece in plan.map_span(w.start, w.end)]
+        bed = music_mod.prepare_track(track, job.file("music.m4a"), duration=duration, level=plan.music_volume,
+                                      speech=music_mod.speech_spans(speech))
     project = job.file("hf")
     compose.write_project(project, plan=plan, words=words, edit_mp4=job.file("edit.mp4"), duration=duration,
                           vendor_dir=settings.vendor_dir, assets_dir=settings.assets_dir, brand=settings.brand,
-                          music=music)
+                          music=bed)
     errors = render.lint(project, settings)
     if errors:
         log.warning("lint reported %d error(s); rendering anyway", len(errors))
@@ -128,12 +142,45 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
         "size_mb": round(job.file("draft.mp4").stat().st_size / 1e6, 1),
         "caption": plan.full_caption(),
         "summary": plan.summary,
+        "music": track_name,
         "segments": [asdict(s) for s in plan.segments],
         "timing": {"plan": round(t_plan - t0, 1), "cut+compose": round(t_render - t_plan, 1),
                    "render": round(time.monotonic() - t_render, 1)},
     }
     job.write_json("draft.json", summary)
     return summary
+
+
+UPLOAD_STEM = "music_upload"        # the owner's track for this job: jobs/<id>/music_upload.<ext>
+
+
+def uploaded_music(job: Job) -> Path | None:
+    files = [p for p in job.path.glob(f"{UPLOAD_STEM}.*") if p.suffix.lower() in music_mod.AUDIO_EXTENSIONS]
+    return files[0] if files else None
+
+
+def upload_name(job: Job) -> str:
+    try:
+        return str(job.read_json(f"{UPLOAD_STEM}.json").get("name") or "")
+    except (OSError, ValueError):
+        return ""
+
+
+def pick_music(plan: EditPlan, uploaded: Path | None, settings: config.Settings,
+               uploaded_name: str = "") -> tuple[Path | None, str]:
+    """The plan's music choice → (audio file, name for the owner). Unknown names mean no music."""
+    if not plan.music:
+        return None, ""
+    if plan.music == music_mod.UPLOADED:
+        if uploaded is None:
+            log.warning("plan asks for an uploaded track, but there is none")
+            return None, ""
+        return uploaded, uploaded_name or uploaded.stem
+    track = music_mod.find(settings.music_dir, plan.music)
+    if track is None:
+        log.warning("plan asks for an unknown track %r", plan.music)
+        return None, ""
+    return track.path, track.name
 
 
 # ------------------------------------------------------------------------------- CLI

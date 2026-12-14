@@ -1,0 +1,205 @@
+"""Music: the owner's track or a library track under the reel, lowered automatically while someone speaks."""
+
+import asyncio
+import dataclasses
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from pipeline import config, editor, music, plan as plan_mod, run as pipeline_run
+from pipeline.plan import EditPlan, Segment
+from tests.fake_services import FakeServices
+
+OWNER = 42
+
+
+class Ducking(unittest.TestCase):
+    def test_short_pauses_stay_ducked(self):
+        words = [(1.0, 1.3), (1.4, 1.8), (2.5, 3.0), (6.0, 6.4)]
+        self.assertEqual(music.speech_spans(words), [(1.0, 3.0), (6.0, 6.4)])
+
+    def test_volume_expression(self):
+        self.assertEqual(music.volume_expression(0.5, []), "0.500")
+        expr = music.volume_expression(0.5, [(1.0, 3.0), (6.0, 6.4)])
+        self.assertTrue(expr.startswith("0.500*(1-0.750*max("), expr)
+        # evaluate it like ffmpeg would, at a few times
+        def at(t):
+            env = {"t": t, "clip": lambda x, lo, hi: min(hi, max(lo, x)), "max": max, "min": min}
+            return eval(expr, {}, env)
+        self.assertAlmostEqual(at(0.0), 0.5)          # music up before anyone speaks
+        self.assertAlmostEqual(at(2.0), 0.125)        # 1/4 under speech
+        self.assertAlmostEqual(at(4.5), 0.5)          # back up in the pause
+        self.assertGreater(at(0.8), 0.125)            # ramping down before the first word
+        self.assertLess(at(0.8), 0.5)
+
+    def test_safe_name(self):
+        self.assertEqual(music.safe_name("  אנרגטי / רוק: מהיר  "), "אנרגטי רוק מהיר")
+
+
+class Choice(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        (self.dir / "library").mkdir()
+        (self.dir / "library" / "אנרגטי.mp3").write_bytes(b"x")
+        (self.dir / "library" / "רגוע.m4a").write_bytes(b"x")
+        (self.dir / "library" / "notes.txt").write_text("not audio")
+        self.s = dataclasses.replace(config.load(), music_dir=self.dir)
+        self.plan = EditPlan(segments=[Segment(0, 10)])
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_library(self):
+        self.assertEqual([t.name for t in music.library(self.dir)], ["אנרגטי", "רגוע"])
+
+    def test_pick(self):
+        up = self.dir / "music_upload.mp3"
+        self.plan.music = "uploaded"
+        self.assertEqual(pipeline_run.pick_music(self.plan, up, self.s, "Song"), (up, "Song"))
+        self.assertEqual(pipeline_run.pick_music(self.plan, None, self.s), (None, ""))
+        self.plan.music = "רגוע"
+        path, name = pipeline_run.pick_music(self.plan, None, self.s)
+        self.assertEqual((path.name, name), ("רגוע.m4a", "רגוע"))
+        self.plan.music = "ג'אז"                     # not in the library
+        self.assertEqual(pipeline_run.pick_music(self.plan, None, self.s), (None, ""))
+        self.plan.music = ""
+        self.assertEqual(pipeline_run.pick_music(self.plan, up, self.s), (None, ""))
+
+    def test_plan_field(self):
+        p = plan_mod.from_dict({"segments": [{"start": 0, "end": 8}], "music": " רגוע ", "music_volume": 9},
+                               source_duration=10, max_seconds=60)
+        self.assertEqual((p.music, p.music_volume), ("רגוע", 1.5))
+        p = plan_mod.from_dict({"segments": [{"start": 0, "end": 8}]}, source_duration=10, max_seconds=60)
+        self.assertEqual((p.music, p.music_volume), ("", 0.5))
+
+    def test_brief(self):
+        self.assertIn("no music is available", editor.music_rule(False, []))
+        rule = editor.music_rule(False, ["אנרגטי", "רגוע"])
+        self.assertIn('"אנרגטי", "רגוע"', rule)
+        self.assertIn("only when the instruction or feedback asks for music", rule)
+        self.assertIn('"uploaded"', editor.music_rule(True, ["רגוע"]))
+
+
+class MusicBot(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.fake = FakeServices.start()
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.root = root
+        self.jobs, self.music = root / "jobs", root / "music"
+        (root / "run" / "deploy").mkdir(parents=True)
+        (root / "run" / "deploy" / "installed").write_text("x")
+        os.environ.update(TELEGRAM_BOT_TOKEN="123:fake", TELEGRAM_ALLOWED_USER_ID=str(OWNER),
+                          TELEGRAM_API_URL=self.fake.url, TELEGRAM_LOCAL_MODE="0",
+                          JOBS_DIR=str(self.jobs), RUN_DIR=str(root / "run"), MUSIC_DIR=str(self.music))
+        from bot import app as bot_app
+        from bot import config as bot_config
+        from pipeline import config as pipeline_config
+        self.bot_app = bot_app
+        self.started = []
+
+        async def fake_enqueue(app, task, reply_to):        # stop before the pipeline
+            self.started.append(task)
+            await reply_to.reply_text("queued")
+        self.patch = mock.patch.object(bot_app, "enqueue", fake_enqueue)
+        self.patch.start()
+        self.app = bot_app.build_app(bot_config.load(), pipeline_config.load())
+        await self.app.initialize()
+        await self.app.start()
+        await bot_app.post_init(self.app)
+        await self.app.updater.start_polling(poll_interval=0.05, timeout=1)
+        self.song = root / "song.mp3"
+        self.song.write_bytes(b"ID3 song")
+
+    async def asyncTearDown(self):
+        await self.app.updater.stop()
+        await self.app.stop()
+        await self.bot_app.post_stop(self.app)
+        await self.app.shutdown()
+        self.patch.stop()
+        os.environ.pop("MUSIC_DIR", None)
+        self.fake.stop()
+        self.tmp.cleanup()
+
+    async def said(self, part, after=0):
+        return await asyncio.to_thread(self.fake.wait_for, lambda m, f, _: part in (f.get("text") or ""), 10, after)
+
+    def make_draft(self, message_id=500):
+        from bot.state import DRAFT, JobState
+        from pipeline.jobs import Job
+        job = Job.create(self.jobs)
+        JobState(job.id, OWNER, status=DRAFT, draft_message_id=message_id).save(self.jobs)
+        return job
+
+    async def test_reply_to_draft_re_edits_with_the_track(self):
+        job = self.make_draft(500)
+        self.fake.send_audio(OWNER, self.song, reply_to=500, title="Flow", performer="DJ")
+        await self.said("queued")
+        task = self.started[0]
+        self.assertEqual((task.kind, task.job_id), ("revise", job.id))
+        self.assertIn("uploaded", task.feedback)
+        self.assertEqual((job.path / "music_upload.mp3").read_bytes(), b"ID3 song")
+        self.assertEqual(json.loads((job.path / "music_upload.json").read_text())["name"], "DJ - Flow")
+        self.assertEqual(pipeline_run.uploaded_music(job).name, "music_upload.mp3")
+
+    async def test_reply_with_caption_is_the_feedback(self):
+        self.make_draft(501)
+        self.fake.send_audio(OWNER, self.song, reply_to=501, caption="מוזיקה חזקה יותר")
+        await self.said("queued")
+        self.assertEqual(self.started[0].feedback, "מוזיקה חזקה יותר")
+
+    async def test_reply_to_something_else(self):
+        self.fake.send_audio(OWNER, self.song, reply_to=999)
+        await self.said("זו לא טיוטה")
+        self.assertEqual(self.started, [])
+
+    async def test_track_for_the_next_reel(self):
+        self.fake.send_audio(OWNER, self.song, title="Flow")
+        await self.said("תיכנס לריל הבא")
+        self.assertTrue((self.music / "next" / "next.mp3").exists())
+        self.fake.send_text(OWNER, "/music")
+        await self.said("מחכה לריל הבא: Flow")
+        self.fake.send_text(OWNER, "ריל קצר https://youtu.be/xyz")
+        await self.said("queued")
+        task = self.started[0]
+        job_dir = self.jobs / task.job_id
+        self.assertEqual((job_dir / "music_upload.mp3").read_bytes(), b"ID3 song")
+        self.assertEqual(json.loads((job_dir / "music_upload.json").read_text())["name"], "Flow")
+        self.assertFalse(list((self.music / "next").glob("next.*")), "used once")
+
+    async def test_cancel_next(self):
+        self.fake.send_audio(OWNER, self.song)
+        await self.said("תיכנס לריל הבא")
+        self.fake.send_text(OWNER, "/music בטל")
+        await self.said("אין מוזיקה שמחכה")
+        self.assertFalse(list((self.music / "next").glob("next.*")))
+
+    async def test_library(self):
+        self.fake.send_audio(OWNER, self.song, caption="ספרייה אנרגטי רוק")
+        await self.said("נשמר בספרייה: אנרגטי רוק")
+        self.assertEqual((self.music / "library" / "אנרגטי רוק.mp3").read_bytes(), b"ID3 song")
+        self.fake.send_audio(OWNER, self.song, caption="לספרייה: רגוע")
+        await self.said("נשמר בספרייה: רגוע")
+        self.fake.send_text(OWNER, "/music")
+        _, (_, fields, _) = await self.said("ספריית המוזיקה")
+        self.assertIn("• אנרגטי רוק\n• רגוע", fields["text"])
+        self.fake.send_text(OWNER, "/music מחק רגוע")
+        await self.said("נמחק מהספרייה: רגוע")
+        self.assertEqual([p.name for p in (self.music / "library").iterdir()], ["אנרגטי רוק.mp3"])
+        self.assertEqual(self.started, [], "library uploads start no job")
+
+
+class DraftText(unittest.TestCase):
+    def test_music_line(self):
+        from bot.app import draft_text
+        from bot.state import JobState
+        text = draft_text(JobState("j", 1, caption="כיתוב"), {"duration": 20, "summary": "קטע", "music": "רגוע"})
+        self.assertIn("קטע\n🎵 מוזיקה: רגוע", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

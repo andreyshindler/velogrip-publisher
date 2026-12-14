@@ -21,11 +21,13 @@ x-reels: &reels
     JOBS_DIR: /app/jobs
     MODELS_DIR: /models
     RUN_DIR: /app/run
+    MUSIC_DIR: /app/music
   volumes:
     - ./jobs:/app/jobs           # job folders + jobs/in (drop clips here) + jobs/out (CLI results)
     - ./models:/models           # whisper models (~550 MB), downloaded once
     - ./assets:/app/assets:ro    # brand.json, logo.png (edit without rebuilding)
     - ./run:/app/run             # deploy requests/results shared with the host (deploy/install.sh)
+    - ./music:/app/music         # music library (library/) and the track for the next reel (next/), via the bot
     - tg-bot-api:/var/lib/telegram-bot-api   # files the local Bot API server downloaded (bigfiles)
   shm_size: 1gb                  # headless Chrome needs more than Docker's 64 MB default
   # Leave headroom for the other services on the VPS:

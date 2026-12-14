@@ -43,7 +43,8 @@ class EditPlan:
     caption_position: str = "bottom"     # bottom | center
     caption_lines: list[CaptionLine] | None = None   # corrected text; None → use transcript words
     original_volume: float = 1.0
-    music_volume: float = 0.3
+    music: str = ""                      # "" | "uploaded" (the owner's track) | a library track name
+    music_volume: float = 0.5            # music level between sentences; lowered automatically under speech
     ig_caption: str = ""
     hashtags: list[str] = field(default_factory=list)
     summary: str = ""
@@ -157,7 +158,8 @@ def from_dict(data: dict, *, source_duration: float, max_seconds: float) -> Edit
         caption_position=position,
         caption_lines=lines,
         original_volume=_num(data.get("original_volume"), 1.0, 0.0, 2.0),
-        music_volume=_num(data.get("music_volume"), 0.3, 0.0, 1.5),
+        music=str(data.get("music") or "").strip()[:80],
+        music_volume=_num(data.get("music_volume"), 0.5, 0.0, 1.5),
         ig_caption=str(data.get("ig_caption") or "").strip()[:2000],
         hashtags=[str(h).strip() for h in hashtags if str(h).strip()][:15],
         summary=str(data.get("summary") or "").strip(),

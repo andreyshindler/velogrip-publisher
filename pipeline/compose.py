@@ -123,7 +123,8 @@ def build_html(plan: EditPlan, lines: list[Line], duration: float, brand: dict, 
                     " playsinline></video>")
 
     if music:
-        body.append(f"<audio {_attrs(id='music', src=music, data_start='0', data_duration=d, data_track_index='1', data_volume=f'{plan.music_volume:.2f}', data_fade_in='0.3', data_fade_out='1.5')}></audio>")
+        # level, ducking under speech and fades are already in the track (pipeline/music.py)
+        body.append(f"<audio {_attrs(id='music', src=music, data_start='0', data_duration=d, data_track_index='1', data_volume='1')}></audio>")
 
     if plan.hook:
         hd = min(plan.hook_seconds, duration)

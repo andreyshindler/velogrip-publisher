@@ -8,6 +8,7 @@ publishing or deleting, and unapproved drafts are swept after DRAFT_TTL_HOURS.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import shutil
@@ -24,6 +25,7 @@ from telegram.ext import (Application, ApplicationBuilder, ApplicationHandlerSto
 
 from pipeline import config as pipeline_config
 from pipeline import media
+from pipeline import music as music_lib
 from pipeline import reference
 from pipeline import run as pipeline
 from pipeline.jobs import Job
@@ -38,6 +40,7 @@ from .timeparse import ScheduleError, describe, parse_when
 log = logging.getLogger("bot")
 
 URL = re.compile(r"https?://\S+")
+LIBRARY_WORD = re.compile(r"^\s*ל?ספרי(?:י)?ה\b[\s:,-]*")
 STYLE_WORD = re.compile(r"^\s*סגנון\b[\s:,-]*")
 JOB_ID = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{6}$")
 TELEGRAM_VIDEO_LIMIT = 49_000_000   # the cloud Bot API refuses uploads over 50 MB
@@ -109,8 +112,11 @@ def clip(text: str, limit: int) -> str:
 def draft_text(state: JobState, result: dict) -> str:
     rev = f" {state.revisions + 1}" if state.revisions else ""
     made = texts.MADE_IN.format(elapsed=result["made_in"]) if result.get("made_in") else ""
+    summary = result.get("summary") or ""
+    if result.get("music"):
+        summary = f"{summary}\n{texts.DRAFT_MUSIC.format(name=result['music'])}".strip()
     head = texts.DRAFT.format(rev=rev, duration=result.get("duration", 0), made=made,
-                              summary=result.get("summary") or "", caption="")
+                              summary=summary, caption="")
     return head + clip(state.caption or "(ריק)", CAPTION_LIMIT - len(head))
 
 
@@ -438,6 +444,21 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await update.effective_message.reply_text("\n".join(lines) or texts.STATUS_EMPTY)
 
 
+async def fetch_telegram_file(context: ContextTypes.DEFAULT_TYPE, file_id: str, target: Path) -> None:
+    tg_file = await context.bot.get_file(file_id, read_timeout=300)
+    saved = Path(tg_file.file_path or "")
+    if _bs(context).local_mode and saved.is_absolute():
+        # Local Bot API server: the file is already on the shared volume. Take it from there
+        # (a clear error if it cannot be read, instead of an HTTP 404) and free the server's copy.
+        await asyncio.to_thread(shutil.copyfile, saved, target)
+        try:
+            saved.unlink(missing_ok=True)
+        except OSError:
+            log.warning("could not delete %s on the Bot API server volume", saved)
+    else:
+        await tg_file.download_to_drive(target, read_timeout=600)
+
+
 async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.effective_message
     video = msg.video or msg.document
@@ -452,18 +473,7 @@ async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     ext = Path(getattr(video, "file_name", None) or "clip.mp4").suffix.lower() or ".mp4"
     target = job.file(f"upload{ext}")
     try:
-        tg_file = await context.bot.get_file(video.file_id, read_timeout=300)
-        saved = Path(tg_file.file_path or "")
-        if _bs(context).local_mode and saved.is_absolute():
-            # Local Bot API server: the file is already on the shared volume. Take it from there
-            # (a clear error if it cannot be read, instead of an HTTP 404) and free the server's copy.
-            await asyncio.to_thread(shutil.copyfile, saved, target)
-            try:
-                saved.unlink(missing_ok=True)
-            except OSError:
-                log.warning("could not delete %s on the Bot API server volume", saved)
-        else:
-            await tg_file.download_to_drive(target, read_timeout=600)
+        await fetch_telegram_file(context, video.file_id, target)
     except (TelegramError, OSError) as exc:
         job.cleanup()
         if "too big" in str(exc).lower():
@@ -474,6 +484,7 @@ async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if style:
         await enqueue_style(context, msg, str(target), job)
         return
+    take_next_music(context, job)
     await enqueue(context.application, Task(job.id, msg.chat_id, "new", source=str(target)), msg)
 
 
@@ -526,6 +537,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     job = Job.create(jobs_dir)
     instruction = (text[:link.start()] + text[link.end():]).strip()
     JobState(job.id, msg.chat_id, instruction=instruction).save(jobs_dir)
+    take_next_music(context, job)
     await enqueue(context.application, Task(job.id, msg.chat_id, "new", source=link.group(0)), msg)
 
 
@@ -575,6 +587,134 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await remove_buttons(context.bot, chat_id, query.message.message_id)
         await remove_buttons(context.bot, chat_id, state.draft_message_id)
         await query.message.reply_text(texts.DELETED)
+
+
+# ------------------------------------------------------------------------------- music
+def _music_dir(context) -> Path:
+    return _ps(context).music_dir
+
+
+def _audio_ext(audio) -> str:
+    ext = Path(getattr(audio, "file_name", None) or "").suffix.lower()
+    if ext in music_lib.AUDIO_EXTENSIONS:
+        return ext
+    mime = (getattr(audio, "mime_type", None) or "").lower()
+    return {"audio/mp4": ".m4a", "audio/x-m4a": ".m4a", "audio/aac": ".aac", "audio/wav": ".wav",
+            "audio/x-wav": ".wav", "audio/ogg": ".ogg", "audio/flac": ".flac"}.get(mime, ".mp3")
+
+
+def _audio_title(audio) -> str:
+    title = " - ".join(x for x in (getattr(audio, "performer", None), getattr(audio, "title", None)) if x)
+    return title or Path(getattr(audio, "file_name", None) or "").stem or "מוזיקה"
+
+
+def _clear(folder: Path, stem: str) -> None:
+    for old in folder.glob(f"{stem}.*"):
+        old.unlink(missing_ok=True)
+
+
+def take_next_music(context, job: Job) -> None:
+    """The track the owner sent before this video becomes this reel's music."""
+    folder = _music_dir(context) / "next"
+    files = [p for p in folder.glob("next.*") if p.suffix.lower() in music_lib.AUDIO_EXTENSIONS] \
+        if folder.is_dir() else []
+    if not files:
+        return
+    try:
+        shutil.move(str(files[0]), job.file(f"{pipeline.UPLOAD_STEM}{files[0].suffix.lower()}"))
+        name = folder / "next.json"
+        if name.exists():
+            shutil.move(str(name), job.file(f"{pipeline.UPLOAD_STEM}.json"))
+    except OSError as exc:
+        log.warning("could not attach the next-reel music: %s", exc)
+
+
+def _draft_for(jobs_dir: Path, message_id: int) -> JobState | None:
+    return next((st for st in all_states(jobs_dir) if st.draft_message_id == message_id), None)
+
+
+async def on_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """An audio file: into the library ("ספרייה <name>"), onto a draft (as a reply to it), or for the next reel."""
+    msg = update.effective_message
+    audio = msg.audio or msg.document
+    limit = _bs(context).max_download_mb
+    if (audio.file_size or 0) > limit * 1_000_000:
+        await msg.reply_text(texts.TOO_BIG.format(limit=limit))
+        return
+    caption = (msg.caption or "").strip()
+    ext = _audio_ext(audio)
+    jobs_dir = _jobs_dir(context)
+    library = LIBRARY_WORD.match(caption)
+    replied = msg.reply_to_message
+    state = _draft_for(jobs_dir, replied.message_id) if replied and not library else None
+    if replied and not library and state is None:
+        await msg.reply_text(texts.MUSIC_NOT_A_DRAFT)
+        return
+    if state is not None and state.status not in (DRAFT, SCHEDULED):
+        await msg.reply_text(texts.BUSY)
+        return
+
+    if library:
+        name = music_lib.safe_name(caption[library.end():] or _audio_title(audio)) or "מוזיקה"
+        folder = _music_dir(context) / "library"
+        stem = name
+    elif state is not None:
+        folder, stem = jobs_dir / state.job_id, pipeline.UPLOAD_STEM
+    else:
+        folder, stem = _music_dir(context) / "next", "next"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        tmp = folder / f".incoming{ext}"
+        await fetch_telegram_file(context, audio.file_id, tmp)
+        _clear(folder, stem)
+        tmp.replace(folder / f"{stem}{ext}")
+    except (TelegramError, OSError) as exc:
+        await msg.reply_text(texts.DOWNLOAD_FAILED.format(error=exc))
+        return
+
+    title = _audio_title(audio)
+    if library:
+        await msg.reply_text(texts.MUSIC_SAVED_LIBRARY.format(name=name))
+    elif state is not None:
+        Job.open(jobs_dir, state.job_id).write_json(f"{pipeline.UPLOAD_STEM}.json", {"name": title})
+        cancel_schedule(context.application, state.job_id)
+        state.status, state.scheduled_at = QUEUED, None
+        state.save(jobs_dir)
+        feedback = caption or texts.MUSIC_FEEDBACK
+        await enqueue(context.application, Task(state.job_id, msg.chat_id, "revise", feedback=feedback), msg)
+    else:
+        (folder / "next.json").write_text(json.dumps({"name": title}, ensure_ascii=False), encoding="utf-8")
+        await msg.reply_text(texts.MUSIC_SAVED_NEXT.format(name=title))
+
+
+async def cmd_music(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/music: the library and the track waiting for the next reel. /music מחק <name>, /music בטל."""
+    msg = update.effective_message
+    args = (msg.text or "").split(maxsplit=2)[1:]
+    root = _music_dir(context)
+    if args and args[0] in ("מחק", "delete") and len(args) > 1:
+        track = music_lib.find(root, args[1])
+        if track is None:
+            await msg.reply_text(texts.MUSIC_NOT_FOUND.format(name=args[1]))
+        else:
+            track.path.unlink(missing_ok=True)
+            await msg.reply_text(texts.MUSIC_DELETED.format(name=track.name))
+        return
+    if args and args[0] in ("בטל", "cancel"):
+        _clear(root / "next", "next")
+        await msg.reply_text(texts.MUSIC_NEXT_CLEARED)
+        return
+    tracks = music_lib.library(root)
+    lines = [texts.MUSIC_LIBRARY_HEAD if tracks else texts.MUSIC_LIBRARY_EMPTY]
+    lines += [f"• {t.name}" for t in tracks]
+    nxt = root / "next" / "next.json"
+    if nxt.exists():
+        try:
+            lines.append(texts.MUSIC_NEXT.format(name=json.loads(nxt.read_text(encoding="utf-8")).get("name", "")))
+        except (OSError, ValueError):
+            pass
+    lines.append(texts.MUSIC_HOWTO)
+    await msg.reply_text("\n".join(lines))
 
 
 # ------------------------------------------------------------------------------- deploy
@@ -699,6 +839,7 @@ async def post_init(app: Application) -> None:
     app.bot_data.update(queue=asyncio.Queue(), busy=None, awaiting={})
     await app.bot.set_my_commands([("help", "איך זה עובד"), ("status", "מה בעבודה ומה מתוזמן"),
                                    ("style", "ניתוח סגנון של ריל לדוגמה"),
+                                   ("music", "ספריית המוזיקה"),
                                    ("cancel", "ביטול הפעולה שמחכה לתשובה"),
                                    ("deploy", "עדכון הבוט לגרסה האחרונה"), ("version", "הגרסה שרצה")])
     await recover(app)
@@ -730,10 +871,12 @@ def build_app(settings: BotSettings, ps: pipeline_config.Settings) -> Applicatio
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("style", cmd_style))
+    app.add_handler(CommandHandler("music", cmd_music))
     app.add_handler(CommandHandler("deploy", cmd_deploy))
     app.add_handler(CommandHandler("version", cmd_version))
     app.add_handler(CallbackQueryHandler(on_deploy_button, pattern=r"^deploy:"))
     app.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, on_video))
+    app.add_handler(MessageHandler(filters.AUDIO | filters.Document.AUDIO, on_audio))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_error_handler(on_error)

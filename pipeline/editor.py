@@ -26,7 +26,8 @@ SCHEMA_EXAMPLE = {
     "caption_position": "bottom",
     "caption_lines": [{"start": 4.3, "end": 5.6, "text": "מסתכלים קדימה"}],
     "original_volume": 1.0,
-    "music_volume": 0.3,
+    "music": "",
+    "music_volume": 0.5,
     "ig_caption": "…",
     "hashtags": ["#mtb", "#אופנייםהרים"],
     "summary": "…",
@@ -60,7 +61,9 @@ of the clip — "או או", "איי איי איי", "וואו", "יאללה", "
 "סעמק" stay, spelled as said; never drop or tone down a word. Fix only words that are clearly misheard, \
 from context; a short odd word right after an exclamation is often a misheard exclamation or slang \
 (whisper hears "סעמק" as "סעמך", "שמור", "שמר" or "סמר": "אך שמור", "אח שמר" → "אח סעמק").
-- `original_volume` 0–2 (1 = unchanged); `music_volume` 0–1.5, used only if the owner supplied music.
+- `original_volume` 0–2 (1 = unchanged).
+- `music`: {music_rule}
+- `music_volume` 0–1.5: the music's level where nobody speaks (0.5 = normal, 0.8 = loud for action-only clips); it is lowered automatically under speech, so explanations stay clear.
 - `ig_caption`: Instagram caption in Hebrew, 1–3 short sentences, warm and direct, at most one emoji, may \
 end with a soft call to book a lesson. No phone numbers, links or prices unless the instruction gives them.
 - `hashtags`: 5–10, Hebrew and English mixed.
@@ -82,8 +85,27 @@ Change what the feedback asks for and keep everything else from the previous pla
 """
 
 
+def music_rule(uploaded: bool, tracks: list[str]) -> str:
+    """What the editor may put in `music`, given what is available."""
+    parts = []
+    if uploaded:
+        parts.append('the owner sent a track for this reel: "uploaded" — use it unless the instruction or '
+                     'feedback asks for no music or for a library track.')
+    if tracks:
+        names = ", ".join(json.dumps(t, ensure_ascii=False) for t in tracks)
+        parts.append(f"music library (pick by name, the name says the mood): {names}. "
+                     + ("Use a library track only if asked to. " if uploaded else
+                        "Use one only when the instruction or feedback asks for music; pick the one whose "
+                        "mood fits what was asked and the clip's pace. "))
+    if not parts:
+        return '"" (no music is available; if the owner asks for music, say in `summary` that they can send ' \
+               'an audio file to the bot).'
+    return " ".join(parts) + '"" = no music. Write the name exactly as listed.'
+
+
 def build_prompt(*, instruction: str, info: MediaInfo, words: list[Word], interval: float,
-                 max_seconds: float, previous: EditPlan | None = None, feedback: str = "") -> str:
+                 max_seconds: float, previous: EditPlan | None = None, feedback: str = "",
+                 uploaded_music: bool = False, tracks: list[str] | None = None) -> str:
     revision = ""
     if previous is not None:
         revision = REVISION.format(previous=json.dumps(previous.to_dict(), ensure_ascii=False),
@@ -92,7 +114,7 @@ def build_prompt(*, instruction: str, info: MediaInfo, words: list[Word], interv
         instruction=instruction.strip() or "A short, energetic reel of the best riding moments.",
         duration=info.duration, width=info.width, height=info.height, orientation=info.orientation,
         audio="yes" if info.has_audio else "no", interval=interval, transcript=as_timed_text(words),
-        max_seconds=max_seconds, revision=revision,
+        max_seconds=max_seconds, revision=revision, music_rule=music_rule(uploaded_music, tracks or []),
         schema=json.dumps(SCHEMA_EXAMPLE, ensure_ascii=False, indent=1),
     )
 
@@ -127,6 +149,7 @@ PLAN_SCHEMA = {
             "type": "object", "required": ["start", "end", "text"],
             "properties": {"start": {"type": "number"}, "end": {"type": "number"}, "text": {"type": "string"}}}},
         "original_volume": {"type": "number"},
+        "music": {"type": "string"},
         "music_volume": {"type": "number"},
         "ig_caption": {"type": "string"},
         "hashtags": {"type": "array", "items": {"type": "string"}},
@@ -162,13 +185,16 @@ def ask_claude(prompt: str, job_dir: Path, settings: Settings) -> tuple[dict | s
 
 def make_plan(*, job_dir: Path, settings: Settings, instruction: str, info: MediaInfo, words: list[Word],
               interval: float, max_seconds: float, previous: EditPlan | None = None,
-              feedback: str = "") -> EditPlan:
+              feedback: str = "", uploaded_music: bool = False, tracks: list[str] | None = None) -> EditPlan:
     if settings.editor != "claude":
         target = previous.duration if previous else min(max_seconds, 30.0)
-        return plan_mod.fallback_plan(info.duration, words, target, orientation=info.orientation)
+        plan = plan_mod.fallback_plan(info.duration, words, target, orientation=info.orientation)
+        plan.music = "uploaded" if uploaded_music else ""
+        return plan
 
     prompt = build_prompt(instruction=instruction, info=info, words=words, interval=interval,
-                          max_seconds=max_seconds, previous=previous, feedback=feedback)
+                          max_seconds=max_seconds, previous=previous, feedback=feedback,
+                          uploaded_music=uploaded_music, tracks=tracks)
     (job_dir / "editor_prompt.md").write_text(prompt, encoding="utf-8")
     last_error = ""
     for attempt in (1, 2):

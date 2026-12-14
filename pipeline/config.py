@@ -36,6 +36,7 @@ class Settings:
     models_dir: Path
     vendor_dir: Path
     assets_dir: Path
+    music_dir: Path       # library/ (named tracks) and next/ (the owner's track for the next reel)
     whisper_bin: str
     whisper_model: str
     whisper_threads: int
@@ -71,6 +72,7 @@ def load() -> Settings:
         models_dir=Path(_env("MODELS_DIR", str(ROOT / "models"))),
         vendor_dir=Path(_env("VELOGRIP_VENDOR_DIR", str(ROOT / "vendor"))),
         assets_dir=assets,
+        music_dir=Path(_env("MUSIC_DIR", str(ROOT / "music"))),
         whisper_bin=_env("WHISPER_BIN", "whisper-cli"),
         whisper_model=_env("WHISPER_MODEL", "large-v3-turbo-q5_0"),
         whisper_threads=int(_env("WHISPER_THREADS", str(os.cpu_count() or 2))),
