@@ -267,6 +267,53 @@ def cut_and_frame(src: Path, out: Path, segments: Sequence[tuple[float, float]],
                       progress=progress)
 
 
+# The cut is an intermediate: composite() encodes the reel once more, so encode it fast, near-lossless.
+# ultrafast at CRF 14 beat veryfast at CRF 17 on both counts (1080p: 9.9 s vs 14.5 s, 54.9 vs 47.6 dB PSNR
+# against a lossless cut); the file is ~4x bigger, and draft() deletes it once the reel is made.
+CUT_PRESET = "ultrafast"
+CUT_CRF = "14"
+
+
+_HALF_DECODE: dict[tuple[str, int, int], bool] = {}
+
+
+def half_decode_ok(src: Path) -> bool:
+    """True when decoding only the reference frames still gives an even >= 30 fps picture. Phones film
+    60 fps HEVC with every other frame a sub-layer non-reference frame that nothing else needs; the reel
+    is 30 fps anyway, so skipping those (`-skip_frame noref`) halves the decoding — most of the cut's
+    time on 4K phone video. Checked on three 1 s stretches (start, middle, end) of HEVC at >= 50 fps:
+    any gap longer than a 30 fps frame (an encoder whose B-frames come in uneven runs) says no.
+    The answer is kept per file (path, size, mtime), so re-edits of a job do not check again."""
+    try:
+        stat = src.stat()
+    except OSError:
+        return False
+    key = (str(src), stat.st_size, stat.st_mtime_ns)
+    if key not in _HALF_DECODE:
+        _HALF_DECODE[key] = _check_half_decode(src)
+    return _HALF_DECODE[key]
+
+
+def _check_half_decode(src: Path) -> bool:
+    try:
+        info = probe(src)
+    except PipelineError:
+        return False
+    if info.video_codec != "hevc" or info.fps < 47:
+        return False
+    for at in (0.0, max(0.0, info.duration / 2 - 0.5), max(0.0, info.duration - 1.5)):
+        try:
+            out = run(["ffprobe", "-v", "error", "-threads", "0", "-select_streams", "v:0", "-skip_frame", "noref",
+                       "-read_intervals", f"{at:.3f}%+1", "-show_entries", "frame=pts_time", "-of", "csv=p=0",
+                       src], timeout=120).stdout
+        except PipelineError:
+            return False
+        times = sorted(float(t) for t in re.findall(r"-?\d+(?:\.\d+)?", out))
+        if len(times) < 20 or max(b - a for a, b in zip(times, times[1:])) > 1 / FPS + 0.004:
+            return False
+    return True
+
+
 def cut_pieces(inputs: Sequence[tuple[Path, bool, tuple[int, int] | None]], out: Path, pieces: Sequence[Piece], *,
                progress: Fraction | None = None) -> float:
     """Cut pieces out of one or more inputs (path, has audio, (width, height)), frame each to
@@ -284,6 +331,7 @@ def cut_pieces(inputs: Sequence[tuple[Path, bool, tuple[int, int] | None]], out:
     total = sum(pc.end - pc.start for pc in pieces)
     done, position = 0.0, 0.0
     names = []
+    half: dict[int, bool] = {}
     try:
         for i, pc in enumerate(pieces):
             length = pc.end - pc.start
@@ -304,12 +352,16 @@ def cut_pieces(inputs: Sequence[tuple[Path, bool, tuple[int, int] | None]], out:
             cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error"]
             if progress is not None:
                 cmd += ["-progress", "pipe:1", "-nostats"]
+            if pc.input not in half:
+                half[pc.input] = half_decode_ok(Path(src))
+            if half[pc.input]:
+                cmd += ["-skip_frame", "noref"]
             cmd += ["-ss", f"{pc.start:.3f}", "-i", src]
             if not has_audio:
                 cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
             cmd += ["-filter_complex", f"{video};{audio}", "-map", "[v]", "-map", "[a]",
                     "-frames:v", str(frames), "-t", f"{seconds:.6f}",
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p",
+                    "-c:v", "libx264", "-preset", CUT_PRESET, "-crf", CUT_CRF, "-pix_fmt", "yuv420p",
                     "-video_track_timescale", "15360", "-c:a", "pcm_s16le", work / name]
             report = None if progress is None else (lambda f, d=done, s=seconds: progress(min(1.0, (d + f * s) / total)))
             run(cmd, on_line=ffmpeg_progress(seconds, report), timeout=30 * 60)

@@ -242,6 +242,7 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
                                     progress=lambda f: progress("render", 0.75 + 0.25 * f))
         finally:
             shutil.rmtree(frames, ignore_errors=True)
+            job.file("edit.mp4").unlink(missing_ok=True)   # every draft cuts afresh; the near-lossless cut is big
     else:
         render.render(project, job.file("rendered.mp4"), settings, _within(progress, "render"))
         final = media.finalize(job.file("rendered.mp4"), job.file("draft.mp4"))
