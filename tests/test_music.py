@@ -84,7 +84,9 @@ class Choice(unittest.TestCase):
         self.assertIn('"uploaded"', editor.music_rule(True, ["רגוע"]))
 
 
-class MusicBot(unittest.IsolatedAsyncioTestCase):
+class BotCase(unittest.IsolatedAsyncioTestCase):
+    """A running bot against fake Telegram; the pipeline is not started (enqueue records the task)."""
+
     async def asyncSetUp(self):
         self.fake = FakeServices.start()
         self.tmp = tempfile.TemporaryDirectory()
@@ -135,13 +137,15 @@ class MusicBot(unittest.IsolatedAsyncioTestCase):
         JobState(job.id, OWNER, status=DRAFT, draft_message_id=message_id).save(self.jobs)
         return job
 
+
+class MusicBot(BotCase):
     async def test_reply_to_draft_re_edits_with_the_track(self):
         job = self.make_draft(500)
         self.fake.send_audio(OWNER, self.song, reply_to=500, title="Flow", performer="DJ")
         await self.said("queued")
         task = self.started[0]
         self.assertEqual((task.kind, task.job_id), ("revise", job.id))
-        self.assertIn("uploaded", task.feedback)
+        self.assertEqual((task.music, task.feedback), ("uploaded", ""))   # only the music changes, no new AI plan
         self.assertEqual((job.path / "music_upload.mp3").read_bytes(), b"ID3 song")
         self.assertEqual(json.loads((job.path / "music_upload.json").read_text())["name"], "DJ - Flow")
         self.assertEqual(pipeline_run.uploaded_music(job).name, "music_upload.mp3")
@@ -193,7 +197,7 @@ class MusicBot(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.started, [], "library uploads start no job")
 
 
-class MusicLinks(MusicBot):
+class MusicLinks(BotCase):
     """"מוזיקה <link>": the server downloads the song's audio (yt-dlp), then as for a file."""
 
     async def asyncSetUp(self):
@@ -272,6 +276,81 @@ class MusicLinks(MusicBot):
     async def test_word_without_link(self):
         self.fake.send_text(OWNER, "מוזיקה")
         await self.said("קישור לשיר")
+
+
+class MusicMenu(BotCase):
+    """🎵 on a draft: the library as buttons (✅ choose, ▶️ listen), "no music", and Pixabay style links."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        (self.music / "library").mkdir(parents=True)
+        for name in ("אנרגטי", "רגוע"):
+            (self.music / "library" / f"{name}.mp3").write_bytes(b"ID3 " + name.encode())
+        self.job = self.make_draft(700)
+
+    def buttons(self, fields):
+        markup = json.loads(fields["reply_markup"])
+        return [b for row in markup["inline_keyboard"] for b in row]
+
+    async def open_menu(self):
+        before = len(self.fake.calls)
+        self.fake.press(OWNER, f"mus:{self.job.id}", 700)
+        _, (_, fields, _) = await self.said("בחר מוזיקה", after=before)
+        return self.buttons(fields)
+
+    async def test_menu_lists_the_library_and_styles(self):
+        buttons = await self.open_menu()
+        labels = [b["text"] for b in buttons]
+        self.assertIn("✅ אנרגטי", labels)
+        self.assertIn("✅ רגוע", labels)
+        self.assertIn("🔇 בלי מוזיקה", labels)
+        self.assertNotIn("🎵 השיר ששלחתי", labels)          # nothing uploaded for this draft
+        urls = [b["url"] for b in buttons if "url" in b]
+        self.assertIn("https://pixabay.com/music/search/rock/", urls)
+        self.assertIn("https://pixabay.com/music/search/hip%20hop/", urls)
+        self.assertTrue(all(len(b.get("callback_data", "").encode()) <= 64 for b in buttons))
+
+    async def test_choose_swaps_only_the_music(self):
+        buttons = await self.open_menu()
+        choose = next(b["callback_data"] for b in buttons if b["text"] == "✅ רגוע")
+        self.fake.press(OWNER, choose, 701)
+        await self.said("queued")
+        task = self.started[0]
+        self.assertEqual((task.kind, task.job_id, task.music), ("revise", self.job.id, "רגוע"))
+
+    async def test_no_music(self):
+        buttons = await self.open_menu()
+        self.fake.press(OWNER, next(b["callback_data"] for b in buttons if b["text"] == "🔇 בלי מוזיקה"), 701)
+        await self.said("queued")
+        self.assertEqual(self.started[0].music, "")
+
+    async def test_listen_sends_the_track(self):
+        buttons = await self.open_menu()
+        self.fake.press(OWNER, next(b["callback_data"] for b in buttons if b["text"] == "▶️ שמע"), 701)
+        await asyncio.to_thread(self.fake.wait_for, lambda m, f, files: m == "sendAudio", 10)
+        self.assertEqual(self.started, [])
+
+    async def test_stale_button(self):
+        buttons = await self.open_menu()
+        choose = next(b["callback_data"] for b in buttons if b["text"] == "✅ אנרגטי")
+        (self.music / "library" / "אנרגטי.mp3").unlink()    # the library changed since the menu was sent
+        self.fake.press(OWNER, choose, 701)
+        await asyncio.to_thread(self.fake.wait_for, lambda m, f, _: m == "answerCallbackQuery"
+                                and "השתנתה" in (f.get("text") or ""), 10)
+        self.assertEqual(self.started, [])
+
+    async def test_my_track_button_when_uploaded(self):
+        (self.job.path / "music_upload.mp3").write_bytes(b"ID3")
+        buttons = await self.open_menu()
+        self.fake.press(OWNER, next(b["callback_data"] for b in buttons if b["text"] == "🎵 השיר ששלחתי"), 701)
+        await self.said("queued")
+        self.assertEqual(self.started[0].music, "uploaded")
+
+    async def test_music_command_has_style_links(self):
+        before = len(self.fake.calls)
+        self.fake.send_text(OWNER, "/music")
+        _, (_, fields, _) = await self.said("ספריית המוזיקה", after=before)
+        self.assertTrue(any("pixabay.com/music/search/epic/" in b.get("url", "") for b in self.buttons(fields)))
 
 
 class DraftText(unittest.TestCase):
