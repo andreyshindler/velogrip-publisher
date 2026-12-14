@@ -22,7 +22,7 @@ from urllib.parse import quote
 from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message, ReplyParameters,
                       Update)
 from telegram.constants import ChatType
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import (Application, ApplicationBuilder, ApplicationHandlerStop, CallbackQueryHandler, Defaults,
                           CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters)
 
@@ -36,7 +36,7 @@ from pipeline.jobs import Job
 from pipeline.publish import IGConfig, PublishError, publish_reel
 
 from . import deploy, texts
-from .progress import NEW, REVISE, STYLE, Tracker, clock
+from .progress import NEW, REVISE, STYLE, Timings, Tracker, clock
 from .config import BotSettings, load
 from .state import DRAFT, FAILED, PUBLISHING, QUEUED, SCHEDULED, WORKING, JobState, all_states
 from .timeparse import ScheduleError, describe, parse_when
@@ -169,16 +169,21 @@ def draft_text(state: JobState, result: dict) -> str:
     return head + clip(state.caption or "(ריק)", CAPTION_LIMIT - len(head))
 
 
-async def set_status(bot, chat_id: int, message_id: int | None, text: str) -> None:
+async def set_status(bot, chat_id: int, message_id: int | None, text: str) -> float:
+    """Edits the status message; returns how many seconds Telegram asked to wait (0 when it did not)."""
     if message_id is None:
-        return
+        return 0.0
     try:
         await bot.edit_message_text(text, chat_id=chat_id, message_id=message_id)
+    except RetryAfter as exc:
+        wait = exc.retry_after
+        return float(wait.total_seconds() if hasattr(wait, "total_seconds") else wait)
     except BadRequest as exc:
         if "not modified" not in str(exc).lower():
             log.debug("status edit failed: %s", exc)
     except TelegramError as exc:
         log.debug("status edit failed: %s", exc)
+    return 0.0
 
 
 async def remove_buttons(bot, chat_id: int, message_id: int | None) -> None:
@@ -201,12 +206,12 @@ def _progress(app: Application, chat_id: int, message_id: int | None):
     return report
 
 
-PROGRESS_EVERY = 5.0   # seconds between redraws of the progress message (Telegram limits edits)
+PROGRESS_EVERY = 2.0   # seconds between redraws of the progress message (Telegram allows ~1 edit/s per chat)
 
 
 def _tracked(app: Application, chat_id: int, message_id: int | None, stages: tuple[str, ...]):
     """A Tracker plus the callback the pipeline thread calls; a new step is drawn at once."""
-    tracker = Tracker(stages)
+    tracker = Tracker(stages, expected=Timings().load())
     loop = asyncio.get_running_loop()
 
     def report(stage: str, fraction: float | None = None) -> None:
@@ -218,11 +223,13 @@ def _tracked(app: Application, chat_id: int, message_id: int | None, stages: tup
 async def _redraw(app: Application, chat_id: int, message_id: int | None, tracker: Tracker) -> None:
     """Keeps the percentage and the clock moving while a step runs."""
     last = None
+    wait = PROGRESS_EVERY
     while True:
-        await asyncio.sleep(PROGRESS_EVERY)
+        await asyncio.sleep(wait)
         text = tracker.text()
+        wait = PROGRESS_EVERY
         if text != last:
-            await set_status(app.bot, chat_id, message_id, text)
+            wait += await set_status(app.bot, chat_id, message_id, text)   # flood control: back off
             last = text
 
 
@@ -338,6 +345,8 @@ async def run_task(app: Application, task: Task) -> None:
     state.status = DRAFT
     state.save(jobs_dir)
     result["made_in"] = clock(time.monotonic() - tracker.started)
+    if not task.music_only:                    # a music swap skips the AI plan: not a usual job
+        Timings().learn(tracker.durations())   # the next progress bar is paced by how long this one took
     await send_draft(app, state, result)
     try:
         await app.bot.delete_message(task.chat_id, task.status_message_id)

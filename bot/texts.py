@@ -46,7 +46,8 @@ STAGES = {
     "publish": "🚀 מפרסם…",
 }
 
-PROGRESS_STEP = "שלב {n} מתוך {total} · ⏱️ {elapsed}"
+PROGRESS_STEP = "{face} {elapsed} · שלב {n} מתוך {total}"
+PROGRESS_LEFT = " · נותרו כ-{left}"
 
 QUEUED = "⏳ קיבלתי. בתור, מקום {pos}."
 QUEUED_FIRST = "⏳ קיבלתי, מתחיל לעבוד."

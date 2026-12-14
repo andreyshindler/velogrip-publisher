@@ -1,6 +1,10 @@
 """Progress: parsing what the tools print, streaming command output, and the bot's progress message."""
+import math
+import re
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 from bot import progress as bp
 from pipeline import media, render, transcribe
@@ -51,9 +55,10 @@ class TrackerTests(unittest.TestCase):
         text = tr.text()
         lines = text.splitlines()
         self.assertIn("50%", lines[0])                       # the step's own percentage
-        self.assertRegex(lines[1], r"^[▰▱]{10} \d+%$")       # overall bar
+        self.assertRegex(lines[1], r"^[▰▱]{20} \d+%$")       # overall bar
         self.assertIn("6 מתוך 6", lines[2])
         self.assertIn("2:15", lines[2])
+        self.assertIn("נותרו כ-", lines[2])
 
     def test_step_without_progress_shows_no_step_percent(self):
         tr = bp.Tracker(bp.NEW, now=FakeClock())
@@ -67,9 +72,119 @@ class TrackerTests(unittest.TestCase):
         self.assertIsNone(tr.fraction)
 
     def test_bar(self):
-        self.assertEqual(bp.bar(0), "▱" * 10)
-        self.assertEqual(bp.bar(1), "▰" * 10)
-        self.assertEqual(bp.bar(0.46), "▰" * 5 + "▱" * 5)
+        self.assertEqual(bp.bar(0), "▱" * 20)
+        self.assertEqual(bp.bar(1), "▰" * 20)
+        self.assertEqual(bp.bar(0.46), "▰" * 9 + "▱" * 11)
+
+
+def percent(text):
+    return int(text.splitlines()[1].split()[-1].rstrip("%"))
+
+
+def left(text):
+    m = re.search(r"נותרו כ-(\d+):(\d\d)", text)
+    return int(m.group(1)) * 60 + int(m.group(2)) if m else None
+
+
+class LiveTests(unittest.TestCase):
+    """The message should move a little on every redraw, not stand still and then jump."""
+    EVERY = 2.0
+
+    def test_silent_step_moves_with_time(self):
+        clock = FakeClock()
+        tr = bp.Tracker(bp.REVISE, now=clock, expected={"plan": 60, "cut": 30, "render": 120})
+        tr.update("plan")                               # the AI plan reports nothing
+        seen = []
+        for _ in range(25):
+            clock.t += self.EVERY
+            seen.append(percent(tr.text()))
+        self.assertEqual(seen, sorted(seen))
+        self.assertGreater(seen[-1], seen[0])
+        self.assertLess(max(b - a for a, b in zip(seen, seen[1:])), 4)
+
+    def test_late_step_slows_but_never_stops_below_the_next(self):
+        self.assertAlmostEqual(bp.by_time(30, 60), 0.45)
+        self.assertAlmostEqual(bp.by_time(60, 60), 0.9)
+        self.assertLess(bp.by_time(600, 60), 0.99)
+        self.assertLess(bp.by_time(120, 60), bp.by_time(180, 60))
+
+    def test_jump_is_spread_over_redraws(self):
+        clock = FakeClock()
+        tr = bp.Tracker(bp.REVISE, now=clock, expected={"plan": 60, "cut": 30, "render": 120})
+        tr.update("render", 0.0)
+        clock.t += self.EVERY
+        before = percent(tr.text())
+        tr.update("render", 0.6)                        # the tool reports a big step at once
+        seen = []
+        for _ in range(6):
+            clock.t += self.EVERY
+            seen.append(percent(tr.text()))
+        self.assertLess(seen[0] - before, 0.85 * (seen[-1] - before))
+        self.assertEqual(seen, sorted(seen))
+        self.assertEqual(seen[-1], math.floor(tr.overall() * 100))
+
+    def test_time_left_counts_down(self):
+        clock = FakeClock()
+        tr = bp.Tracker(bp.REVISE, now=clock, expected={"plan": 40, "cut": 30, "render": 100})
+        tr.update("plan")
+        values = []
+        for _ in range(10):
+            clock.t += self.EVERY
+            values.append(left(tr.text()))
+        values = [v for v in values if v is not None]
+        self.assertTrue(values)
+        self.assertEqual(values, sorted(values, reverse=True))
+        self.assertLessEqual(values[0], 175)
+        self.assertGreater(values[-1], 100)
+
+    def test_time_left_from_tool_pace(self):
+        clock = FakeClock()
+        tr = bp.Tracker(bp.REVISE, now=clock, expected={"plan": 40, "cut": 30, "render": 100})
+        tr.update("render")
+        clock.t += 50
+        tr.update("render", 0.5)                        # half done after 50 s → about 50 s left
+        rest = tr.remaining()
+        self.assertAlmostEqual(rest, 50, delta=1)
+
+    def test_clock_face_turns(self):
+        clock = FakeClock()
+        tr = bp.Tracker(bp.REVISE, now=clock)
+        tr.update("plan")
+        faces = {tr.text().splitlines()[2][0] for _ in range(3)}
+        self.assertEqual(len(faces), 3)
+
+    def test_step_durations(self):
+        clock = FakeClock()
+        tr = bp.Tracker(bp.REVISE, now=clock)
+        tr.update("plan")
+        clock.t += 30
+        tr.update("cut")
+        clock.t += 10
+        tr.update("render")
+        clock.t += 90
+        self.assertEqual(tr.durations(), {"plan": 30, "cut": 10, "render": 90})
+
+
+class TimingsTests(unittest.TestCase):
+    def test_learns_a_moving_average_and_survives_a_bad_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = bp.Timings(Path(tmp) / "run" / "progress.json")
+            self.assertEqual(t.load(), bp.DEFAULT_SECONDS)
+            t.learn({"plan": 100.0, "nonsense": 5})
+            plan = t.load()["plan"]
+            self.assertGreater(plan, bp.DEFAULT_SECONDS["plan"])
+            self.assertLess(plan, 100)
+            self.assertNotIn("nonsense", t.load())
+            for _ in range(15):
+                t.learn({"plan": 100.0})
+            self.assertAlmostEqual(t.load()["plan"], 100, delta=1)
+            t.path.write_text("{broken")
+            self.assertEqual(t.load(), bp.DEFAULT_SECONDS)
+
+    def test_unwritable_place_is_ignored(self):
+        t = bp.Timings(Path("/proc/no/such/progress.json"))
+        t.learn({"plan": 10.0})
+        self.assertEqual(t.load(), bp.DEFAULT_SECONDS)
 
 
 class ToolOutputTests(unittest.TestCase):
