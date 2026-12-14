@@ -18,7 +18,7 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 
 # Riding-coach words the owner says a lot (instruction clips), added to whisper's hint
-COACHING = ["דגש", "סיבובים", "מבט קדימה", "מיקום גוף", "בלימה"]
+COACHING = ["דגש", "סיבובים", "מבט קדימה", "מיקום גוף", "בלימה", "ונפגש בשבילים"]   # the last: the sign-off
 MAX_WORDS = 15        # learned words in whisper's hint (its prompt is short: ~220 tokens)
 MAX_FIXES = 30        # corrections shown to the editor
 _TOKEN = re.compile(r"[\w֐-׿'\"׳״-]+")

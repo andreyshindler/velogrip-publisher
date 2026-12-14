@@ -67,7 +67,8 @@ of the clip — "או או", "איי איי איי", "וואו", "יאללה", "
 from context; a short odd word right after an exclamation is often a misheard exclamation or slang \
 (whisper hears "סעמק" as "סעמך", "שמור", "שמר" or "סמר": "אך שמור", "אח שמר" → "אח סעמק"). \
 Most VeloGrip clips are a riding coach explaining technique: a word that makes a coaching sentence odd \
-is probably misheard (e.g. "זה הרבה סיבובים" was really "זה דגש על סיבובים").
+is probably misheard (e.g. "זה הרבה סיבובים" was really "זה דגש על סיבובים"). The owner often signs off \
+with "ונפגש בשבילים" (whisper wrote "ואני אפגש בשבילים").
 - `original_volume` 0–2 (1 = unchanged).
 - `music`: {music_rule}
 - `music_volume` 0–1.5: the music's level where nobody speaks (0.5 = normal, 0.8 = loud for action-only clips); it is lowered automatically under speech, so explanations stay clear.
