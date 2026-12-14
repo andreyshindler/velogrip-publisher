@@ -920,11 +920,55 @@ MAX_MENU_TRACKS = 30
 
 def part_keyboard(job_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
+        [InlineKeyboardButton(texts.BTN_PREVIEWS, callback_data=f"mprev:{job_id}"),
+         InlineKeyboardButton(texts.BTN_FULL_SONG, callback_data=f"mfull:{job_id}")],
         [InlineKeyboardButton(texts.BTN_FROM_TOP, callback_data=f"mpt:{job_id}:0"),
          InlineKeyboardButton(texts.BTN_LOUDEST, callback_data=f"mpt:{job_id}:L")],
         [InlineKeyboardButton(at_time(s), callback_data=f"mpt:{job_id}:{s}") for s in (30, 60, 90)],
         [InlineKeyboardButton(texts.BTN_CLOSE, callback_data="mx")],
     ])
+
+
+async def send_song_parts(context, chat_id: int, job: Job, full: bool) -> None:
+    """🎧: the whole song (the owner types a time), or reel-long pieces of it, each with ✅."""
+    track, name = pipeline.job_track(job, _ps(context))
+    if track is None:
+        await context.bot.send_message(chat_id, texts.MUSIC_PART_NONE)
+        return
+    context.bot_data["awaiting"][chat_id] = ("music_start", job.id)   # a typed time still works
+    if full:
+        with track.open("rb") as fh:
+            await context.bot.send_audio(chat_id, audio=fh, title=name, filename=f"{name}{track.suffix}",
+                                         caption=texts.MUSIC_FULL_CAPTION, read_timeout=120, write_timeout=300)
+        return
+    status = await context.bot.send_message(chat_id, texts.MUSIC_PREVIEWS_MAKING)
+    try:
+        duration = float(job.read_json("draft.json").get("duration") or 20)
+    except (OSError, ValueError, AttributeError):
+        duration = 20.0
+    folder = job.file("previews")
+    try:
+        items = await asyncio.to_thread(music_lib.previews, track, folder, duration)
+        n = 0
+        for item in items:
+            if item.loudest:
+                head = texts.PREVIEW_LOUDEST
+            else:
+                n += 1
+                head = texts.PREVIEW_PIECE.format(n=n)
+            label = f"{head} · {at_time(item.start)}–{at_time(item.end)}"
+            keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(
+                texts.BTN_THIS_PART, callback_data=f"mpt:{job.id}:{int(item.start)}")]])
+            with item.path.open("rb") as fh:
+                await context.bot.send_audio(chat_id, audio=fh, title=label, performer=name, caption=label,
+                                             filename=f"part{int(item.start)}.mp3", reply_markup=keyboard,
+                                             read_timeout=120, write_timeout=300)
+    except (media.PipelineError, OSError) as exc:
+        await status.edit_text(texts.MUSIC_PREVIEWS_FAILED.format(error=clip(str(exc), 500)))
+        return
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    await status.edit_text(texts.MUSIC_PREVIEWS_DONE)
 
 
 def _plan_music(job: Job) -> str:
@@ -1011,6 +1055,10 @@ async def on_music_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         context.bot_data["awaiting"][query.message.chat_id] = ("music_start", job_id)
         await query.edit_message_text(texts.MUSIC_PART_ASK, reply_markup=part_keyboard(job_id))
         return
+    if action in ("mprev", "mfull"):                     # 🎧 listen, then choose
+        await query.answer()
+        await send_song_parts(context, query.message.chat_id, job, full=action == "mfull")
+        return
     start = None
     choice: str | None = None
     if action == "mpt":
@@ -1044,7 +1092,10 @@ async def on_music_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     await query.answer()
     try:
-        await query.message.delete()
+        if query.message.audio:                          # a piece to listen to: keep it, drop its button
+            await query.edit_message_reply_markup(reply_markup=None)
+        else:
+            await query.message.delete()
     except TelegramError:
         pass
     cancel_schedule(context.application, job_id)
@@ -1216,7 +1267,7 @@ def build_app(settings: BotSettings, ps: pipeline_config.Settings) -> Applicatio
     app.add_handler(CommandHandler("deploy", cmd_deploy))
     app.add_handler(CommandHandler("version", cmd_version))
     app.add_handler(CallbackQueryHandler(on_deploy_button, pattern=r"^deploy:"))
-    app.add_handler(CallbackQueryHandler(on_music_button, pattern=r"^(mus|ms|mp|mn|mu|mx|mt|mk|ml|mc|mcut|mpt)(:|$)"))
+    app.add_handler(CallbackQueryHandler(on_music_button, pattern=r"^(mus|ms|mp|mn|mu|mx|mt|mk|ml|mc|mcut|mpt|mprev|mfull)(:|$)"))
     app.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, on_video))
     app.add_handler(MessageHandler(filters.AUDIO | filters.Document.AUDIO, on_audio))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))

@@ -19,6 +19,7 @@ import sys
 import time
 from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Callable
 
 from . import compose, config, download, editor, media, render, transcribe
@@ -179,6 +180,15 @@ def upload_start(job: Job) -> float | None:
         return plan_mod.music_start(job.read_json(f"{UPLOAD_STEM}.json").get("start"))
     except (OSError, ValueError, AttributeError):
         return None
+
+
+def job_track(job: Job, settings: config.Settings) -> tuple[Path | None, str]:
+    """The track the draft uses now (plan.json) → (file, name); (None, "") without music."""
+    try:
+        music = str(job.read_json("plan.json").get("music") or "")
+    except (OSError, ValueError, AttributeError):
+        return None, ""
+    return pick_music(SimpleNamespace(music=music), uploaded_music(job), settings, upload_name(job))
 
 
 def pick_music(plan: EditPlan, uploaded: Path | None, settings: config.Settings,

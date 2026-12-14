@@ -3,6 +3,8 @@
 import asyncio
 import dataclasses
 import json
+import subprocess
+import shutil
 import os
 import tempfile
 import unittest
@@ -407,8 +409,8 @@ class WhichDraft(BotCase):
         self.assertEqual(self.started, [])
 
 
-class MusicPart(BotCase):
-    """Which part of the song: a time with the track ("1:20", "פזמון") or ✂️ in the 🎵 menu."""
+class PartCase(BotCase):
+    """A draft with music, and the ✂️ menu."""
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -428,6 +430,10 @@ class MusicPart(BotCase):
         self.fake.press(OWNER, cut, fields["_mid"])
         _, (_, fields, _) = await self.said("מאיפה להתחיל", after=before)
         return fields
+
+
+class MusicPart(PartCase):
+    """Which part of the song: a time with the track ("1:20", "פזמון") or ✂️ in the 🎵 menu."""
 
     async def test_loudest_button(self):
         fields = await self.ask_part()
@@ -470,7 +476,77 @@ class MusicPart(BotCase):
                          {"name": "Flow", "start": "loudest"})
 
 
+class ListenParts(PartCase):
+    """🎧 in the ✂️ menu: reel-long pieces with ✅, or the whole song."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        (self.job.path / "music_upload.mp3").write_bytes(b"ID3 flow")
+        self.job.write_json("music_upload.json", {"name": "Flow"})
+        self.job.write_json("draft.json", {"duration": 20})
+
+    def fake_previews(self, src, folder, duration):
+        self.asked = (src, duration)
+        folder.mkdir(parents=True, exist_ok=True)
+        items = []
+        for i, (start, loud) in enumerate([(70, True), (0, False), (20, False)]):
+            (folder / f"p{i}.mp3").write_bytes(b"ID3 part")
+            items.append(music.Preview(start, start + duration, folder / f"p{i}.mp3", loud))
+        return items
+
+    async def test_pieces_then_choose(self):
+        fields = await self.ask_part()
+        prev = next(b["callback_data"] for b in self.buttons(fields) if b["text"] == "🎧 קטעים לבחירה")
+        with mock.patch.object(self.bot_app.music_lib, "previews", self.fake_previews):
+            self.fake.press(OWNER, prev, 0)
+            await self.said("לחץ ✅ על הקטע")
+        self.assertEqual(self.asked, (self.job.path / "music_upload.mp3", 20.0))
+        sent = [f for m, f, _ in self.fake.calls if m == "sendAudio"]
+        self.assertEqual([f["caption"] for f in sent], ["🔥 הכי חזק · 1:10–1:30", "קטע 1 · 0:00–0:20", "קטע 2 · 0:20–0:40"])
+        self.assertFalse((self.job.path / "previews").exists())                  # cleaned up
+        pick = json.loads(sent[0]["reply_markup"])["inline_keyboard"][0][0]
+        self.assertEqual(pick["text"], "✅ את זה")
+        self.fake.press(OWNER, pick["callback_data"], sent[0]["_mid"])
+        await self.said("queued")
+        self.assertEqual((self.started[0].music, self.started[0].music_start), (None, 70.0))
+
+    async def test_whole_song_then_type(self):
+        fields = await self.ask_part()
+        full = next(b["callback_data"] for b in self.buttons(fields) if b["text"] == "🎧 השיר המלא")
+        self.fake.press(OWNER, full, 0)
+        _, (_, sent, _) = await asyncio.to_thread(self.fake.wait_for, lambda m, f, _: m == "sendAudio", 10)
+        self.assertIn("הזמן מופיע בנגן", sent["caption"])
+        self.fake.send_text(OWNER, "2:05")
+        await self.said("queued")
+        self.assertEqual(self.started[0].music_start, 125.0)
+
+
+@unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+class RealPreviews(unittest.TestCase):
+    def test_pieces_from_a_song(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            song = Path(tmp) / "song.mp3"
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=f=440:d=20", "-f", "lavfi", "-i",
+                            "sine=f=3000:d=10", "-f", "lavfi", "-i", "sine=f=440:d=30", "-filter_complex",
+                            "[0]volume=0.05[a];[1]volume=0.8[b];[2]volume=0.05[c];[a][b][c]concat=n=3:v=0:a=1",
+                            "-c:a", "libmp3lame", str(song)], check=True)
+            items = music.previews(song, Path(tmp) / "p", 10.0)
+            self.assertEqual((items[0].start, items[0].loudest), (20.0, True))
+            self.assertEqual([i.start for i in items[1:]], [0.0, 10.0, 30.0, 40.0, 50.0])   # 20 is the loudest one
+            for i in items:
+                self.assertGreater(i.path.stat().st_size, 10_000)
+                self.assertAlmostEqual(music.track_seconds(i.path), i.end - i.start, delta=0.15)
+
+
 class Offsets(unittest.TestCase):
+    def test_preview_starts(self):
+        self.assertEqual(music.preview_starts(15, 20, 0), [(0.0, False)])            # shorter than the reel
+        got = music.preview_starts(180, 20, 63)
+        self.assertEqual(got[0], (63.0, True))
+        self.assertEqual([s for s, _ in got[1:]], [0.0, 25.0, 50.0, 75.0, 100.0, 125.0, 150.0])
+        got = music.preview_starts(60, 20, 20)
+        self.assertEqual([s for s, _ in got[1:]], [0.0, 40.0])                       # 20 = the loudest
+
     def test_music_offset(self):
         from bot.app import music_offset
         self.assertEqual(music_offset("1:20"), 80.0)

@@ -10,6 +10,7 @@ in and out. HyperFrames then plays it as is.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -129,6 +130,45 @@ def resolve_start(src: Path, start: float | str | None, duration: float) -> floa
     if length and start >= length - 1:
         return max(0.0, length - duration) if length > duration else 0.0
     return start
+
+
+MAX_PREVIEWS = 8                 # pieces of the song sent to listen to, besides the strongest one
+
+
+@dataclass
+class Preview:
+    start: float
+    end: float
+    path: Path
+    loudest: bool = False
+
+
+def preview_starts(length: float, duration: float, loudest: float,
+                   pieces: int = MAX_PREVIEWS) -> list[tuple[float, bool]]:
+    """Where the listening pieces start: the strongest part first, then the song in even steps
+    (reel-long, or longer for a long song, rounded to 5 s), skipping steps right next to the strongest."""
+    if length <= duration + 1:
+        return [(0.0, False)]
+    step = math.ceil(max(duration, length / pieces) / 5) * 5
+    starts = [i * step for i in range(pieces) if i * step < length - min(duration, step) / 2]
+    near = min(5.0, duration / 2)
+    return [(float(loudest), True)] + [(float(s), False) for s in starts if abs(s - loudest) >= near]
+
+
+def previews(src: Path, folder: Path, duration: float) -> list[Preview]:
+    """Short MP3s of the song, each as long as the reel, to choose a part by ear."""
+    folder.mkdir(parents=True, exist_ok=True)
+    length = track_seconds(src)
+    loud = round(loudest_start(loudness_levels(src), duration)) if length > duration + 1 else 0
+    items = []
+    for i, (start, is_loud) in enumerate(preview_starts(length, duration, loud)):
+        end = min(length, start + duration) if length else start + duration
+        out = folder / f"preview_{i}.mp3"
+        run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-ss", f"{start:.2f}", "-t", f"{end - start:.2f}", "-i", src,
+             "-vn", "-sn", "-af", f"afade=t=in:d=0.2,afade=t=out:st={max(0.0, end - start - 0.5):.2f}:d=0.5",
+             "-ac", "2", "-c:a", "libmp3lame", "-b:a", "128k", out], timeout=120)
+        items.append(Preview(start, end, out, is_loud))
+    return items
 
 
 def prepare_track(src: Path, out: Path, *, duration: float, level: float,
