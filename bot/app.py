@@ -33,6 +33,7 @@ from pipeline import media
 from pipeline import music as music_lib
 from pipeline import reference
 from pipeline import run as pipeline
+from pipeline import transcribe as transcribe_lib
 from pipeline.jobs import Job
 from pipeline.publish import IGConfig, PublishError, publish_reel
 
@@ -770,7 +771,45 @@ async def on_collect_button(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.effective_message
-    text = (msg.text or "").strip()
+    await handle_text(context, msg, (msg.text or "").strip())
+
+
+VOICE_MAX_SECONDS = 180
+
+
+async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """A voice message is the same as typing its words: whisper turns it into text, the bot shows what it
+    heard, then treats it like a text message (an answer the bot waits for, a reply to a draft, ...)."""
+    msg = update.effective_message
+    voice = msg.voice
+    length = voice.duration or 0
+    length = length.total_seconds() if hasattr(length, "total_seconds") else length   # PTB: int now, timedelta later
+    if length > VOICE_MAX_SECONDS:
+        await msg.reply_text(texts.VOICE_TOO_LONG.format(minutes=VOICE_MAX_SECONDS // 60))
+        return
+    note = await msg.reply_text(texts.VOICE_LISTENING)
+    folder = _jobs_dir(context) / "voice"
+    folder.mkdir(parents=True, exist_ok=True)
+    src = folder / f"{msg.chat_id}_{msg.message_id}.ogg"
+    try:
+        await fetch_telegram_file(context, voice.file_id, src)
+        async with context.bot_data.setdefault("voice_lock", asyncio.Lock()):   # one at a time beside the pipeline
+            text = await asyncio.to_thread(transcribe_lib.speech_to_text, src, _ps(context))
+    except Exception as exc:
+        log.warning("voice message not transcribed: %s", exc)
+        await note.edit_text(texts.VOICE_FAILED.format(error=clip(str(exc), 300)))
+        return
+    finally:
+        src.unlink(missing_ok=True)
+    if not text:
+        await note.edit_text(texts.VOICE_EMPTY)
+        return
+    await note.edit_text(texts.VOICE_HEARD.format(text=clip(text, 3500)))
+    await handle_text(context, msg, text)
+
+
+async def handle_text(context: ContextTypes.DEFAULT_TYPE, msg: Message, text: str) -> None:
+    """What the owner wrote (or said, see on_voice)."""
     jobs_dir = _jobs_dir(context)
     pending = context.bot_data["awaiting"].pop(msg.chat_id, None)
     if pending:
@@ -1555,6 +1594,7 @@ def build_app(settings: BotSettings, ps: pipeline_config.Settings) -> Applicatio
     app.add_handler(CallbackQueryHandler(on_loose_button, pattern=r"^fb:"))
     app.add_handler(MessageHandler(filters.AUDIO | filters.Document.AUDIO, on_audio))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_handler(MessageHandler(filters.VOICE, on_voice))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_error_handler(on_error)
     return app

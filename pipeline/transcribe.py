@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Callable
 
 from .config import Settings
-from .media import PipelineError, run
+from .media import PipelineError, extract_audio, run
 
 log = logging.getLogger(__name__)
 
@@ -217,3 +217,15 @@ def as_timed_text(words: list[Word]) -> str:
         note = f"   (unsure: {' '.join(low)})" if low else ""
         rows.append(f"[{line[0].start:6.2f}–{line[-1].end:6.2f}] {' '.join(w.text for w in line)}{note}")
     return "\n".join(rows)
+
+
+def speech_to_text(src: Path, settings: Settings, language: str | None = None) -> str:
+    """A voice message as plain text (the owner speaking an instruction instead of typing it)."""
+    wav = src.with_suffix(".wav")
+    try:
+        extract_audio(src, wav)
+        words = transcribe(wav, settings, language)
+    finally:
+        wav.unlink(missing_ok=True)
+        src.with_suffix(".json").unlink(missing_ok=True)   # whisper's own output next to the WAV
+    return " ".join(w.text.strip() for w in words if w.text.strip())

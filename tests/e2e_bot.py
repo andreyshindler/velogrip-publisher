@@ -12,6 +12,7 @@ import asyncio
 import html
 import json
 import os
+import subprocess
 import sys
 import traceback
 from pathlib import Path
@@ -87,6 +88,26 @@ def scenario(fake: FakeServices, clip: Path, jobs_dir: Path) -> None:
     assert "VELOGRIP" in page
     draft2, btn = draft3, buttons(draft3)
     print("✓ caption text fixed → draft 3, same cut, IG caption kept")
+
+    voice = jobs_dir / "voice_test.ogg"            # the owner speaks a change instead of typing it
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(clip), "-vn", "-t", "6", "-c:a", "libopus",
+                    "-ac", "1", str(voice)], check=True)
+    mark = len(fake.calls)
+    fake.send_voice(OWNER, voice, duration=6, reply_to=draft3["_mid"])
+    _, (_, heard, _) = said("🎤 שמעתי", after=mark, timeout=300)
+    assert len(heard["text"].splitlines()[1]) > 3, heard["text"]
+    i, (_, draft4, _) = fake.wait_for(lambda m, f, _: m == "sendVideo", after=mark, timeout=900)
+    assert "טיוטה 4" in draft4["caption"], draft4["caption"]
+    assert not list((jobs_dir / "voice").glob("*")), "the recording is deleted"
+    voice.unlink()
+    draft2, btn = draft4, buttons(draft4)
+    print("✓ voice message → heard:", heard["text"].splitlines()[1][:60], "→ draft 4")
+
+    mark = len(fake.calls)                          # a re-edit writes a new IG caption: set ours again
+    fake.press(OWNER, btn["cap"], draft2["_mid"])
+    said("שלח את הכיתוב החדש", after=mark)
+    fake.send_text(OWNER, "כיתוב חדש לבדיקה #mtb")
+    said("הכיתוב עודכן", after=mark)
 
     mark = len(fake.calls)
     fake.press(OWNER, btn["sch"], draft2["_mid"])

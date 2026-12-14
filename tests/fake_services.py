@@ -132,6 +132,16 @@ class FakeServices:
                                          "chat": {"id": user_id, "type": "private"}, "from": BOT_USER}
         self._push({"message": self._message(user_id, **extra)})
 
+    def send_voice(self, user_id: int, path: Path, duration: int = 5, reply_to: int | None = None) -> None:
+        file_id = f"voc{len(self.files) + 1}"
+        self.files[file_id] = path
+        extra = {"voice": {"file_id": file_id, "file_unique_id": file_id + "u", "duration": duration,
+                           "file_size": path.stat().st_size, "mime_type": "audio/ogg"}}
+        if reply_to is not None:
+            extra["reply_to_message"] = {"message_id": reply_to, "date": int(time.time()),
+                                         "chat": {"id": user_id, "type": "private"}, "from": BOT_USER}
+        self._push({"message": self._message(user_id, **extra)})
+
     def press(self, user_id: int, data: str, message_id: int) -> None:
         msg = {"message_id": message_id, "date": int(time.time()), "chat": {"id": user_id, "type": "private"},
                "from": BOT_USER, "text": "…"}
