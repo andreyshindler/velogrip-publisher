@@ -19,10 +19,11 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyParameters, Update
+from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message, ReplyParameters,
+                      Update)
 from telegram.constants import ChatType
 from telegram.error import BadRequest, TelegramError
-from telegram.ext import (Application, ApplicationBuilder, ApplicationHandlerStop, CallbackQueryHandler,
+from telegram.ext import (Application, ApplicationBuilder, ApplicationHandlerStop, CallbackQueryHandler, Defaults,
                           CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters)
 
 from pipeline import config as pipeline_config
@@ -1089,7 +1090,9 @@ async def post_stop(app: Application) -> None:
 
 
 def build_app(settings: BotSettings, ps: pipeline_config.Settings) -> Application:
+    # no link previews: the help's example links otherwise pull in an Instagram card
     builder = (ApplicationBuilder().token(settings.token).post_init(post_init).post_stop(post_stop)
+               .defaults(Defaults(link_preview_options=LinkPreviewOptions(is_disabled=True)))
                .connect_timeout(30).read_timeout(60).write_timeout(600).media_write_timeout(600)
                .get_updates_read_timeout(60))
     if settings.api_url:

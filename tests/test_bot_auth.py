@@ -82,6 +82,8 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
         replies = [(m, fl.get("chat_id")) for m, fl, _ in calls
                    if m not in ("leaveChat", "getUpdates", "setMyCommands", "deleteWebhook", "getMe")]
         self.assertEqual(replies, [("sendMessage", str(OWNER))], replies)   # only the owner's /start
+        help_msg = next(fl for m, fl, _ in calls if m == "sendMessage")
+        self.assertIn('"is_disabled": true', help_msg.get("link_preview_options", ""))   # no Instagram card
         left = sorted(fl["chat_id"] for m, fl, _ in calls if m == "leaveChat")
         self.assertEqual(left, ["-100123", "-100555"])
         self.assertFalse((self.deploy / "request.json").exists())          # no deploy
