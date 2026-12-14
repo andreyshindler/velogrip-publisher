@@ -19,6 +19,7 @@ from .media import run
 
 AUDIO_EXTENSIONS = (".mp3", ".m4a", ".aac", ".wav", ".ogg", ".oga", ".opus", ".flac")
 UPLOADED = "uploaded"            # the plan's name for the track the owner sent for this reel
+LOUDEST = "loudest"              # music_start: the strongest part of the track
 DUCK = 0.4                       # music level under speech, relative to its level between sentences (-8 dB)
 RAMP = 0.35                      # seconds to go down before speech and back up after it
 JOIN_GAP = 1.2                   # pauses shorter than this stay ducked (no pumping between words)
@@ -74,13 +75,70 @@ def volume_expression(level: float, spans: Sequence[tuple[float, float]], duck: 
     return f"{level:.3f}*(1-{1 - duck:.3f}*{ducked})"
 
 
+STEP = 0.5                       # resolution of the loudness scan, seconds
+
+
+def track_seconds(src: Path) -> float:
+    out = run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", src], timeout=60)
+    try:
+        return float(out.stdout.strip())
+    except ValueError:
+        return 0.0
+
+
+def loudness_levels(src: Path, step: float = STEP) -> list[float]:
+    """RMS level (dB) of every `step` seconds of the track; -inf for silence."""
+    rate = 8000
+    out = run(["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-i", src, "-vn", "-ac", "1", "-af",
+               f"aresample={rate},asetnsamples=n={int(rate * step)}:p=0,astats=metadata=1:reset=1,"
+               "ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-",
+               "-f", "null", "-"], timeout=5 * 60)
+    levels = []
+    for line in out.stdout.splitlines():
+        if "RMS_level=" in line:
+            try:
+                levels.append(float(line.split("=", 1)[1]))
+            except ValueError:
+                levels.append(float("-inf"))
+    return levels
+
+
+def loudest_start(levels: Sequence[float], duration: float, step: float = STEP) -> float:
+    """Start (s) of the `duration`-long window with the most energy: usually the chorus or the drop."""
+    n = max(1, round(duration / step))
+    if len(levels) <= n:
+        return 0.0
+    power = [0.0 if v == float("-inf") else 10 ** (v / 10) for v in levels]
+    window = sum(power[:n])
+    best, best_i = window, 0
+    for i in range(1, len(power) - n + 1):
+        window += power[i + n - 1] - power[i - 1]
+        if window > best * 1.0001:          # ties → the earlier start
+            best, best_i = window, i
+    return best_i * step
+
+
+def resolve_start(src: Path, start: float | str | None, duration: float) -> float:
+    """The plan's music_start → seconds into the track (0 when it would start past the end)."""
+    if start in (None, 0, 0.0):
+        return 0.0
+    if start == LOUDEST:
+        return loudest_start(loudness_levels(src), duration)
+    length = track_seconds(src)
+    start = float(start)
+    if length and start >= length - 1:
+        return max(0.0, length - duration) if length > duration else 0.0
+    return start
+
+
 def prepare_track(src: Path, out: Path, *, duration: float, level: float,
-                  speech: Sequence[tuple[float, float]]) -> Path:
-    """The music bed for the reel, exactly `duration` long, as AAC in out (.m4a)."""
+                  speech: Sequence[tuple[float, float]], start: float = 0.0) -> Path:
+    """The music bed for the reel, exactly `duration` long, from `start` s into the track (looping
+    from the top when it runs out), as AAC in out (.m4a)."""
     fade_out = min(1.5, duration / 3)
     expr = volume_expression(level, speech)
     af = (f"aresample=48000,loudnorm=I={LOUDNESS}:TP=-1.5:LRA=11,aresample=48000,"
-          f"atrim=0:{duration:.3f},asetpts=PTS-STARTPTS,"
+          f"atrim={start:.3f}:{start + duration:.3f},asetpts=PTS-STARTPTS,"
           f"volume='{expr}':eval=frame,"
           f"afade=t=in:st=0:d=0.4,afade=t=out:st={max(0.0, duration - fade_out):.3f}:d={fade_out:.3f}")
     run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-stream_loop", "-1", "-i", src, "-vn", "-sn",

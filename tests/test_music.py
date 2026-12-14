@@ -407,12 +407,108 @@ class WhichDraft(BotCase):
         self.assertEqual(self.started, [])
 
 
+class MusicPart(BotCase):
+    """Which part of the song: a time with the track ("1:20", "פזמון") or ✂️ in the 🎵 menu."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        (self.music / "library").mkdir(parents=True)
+        (self.music / "library" / "רוק.mp3").write_bytes(b"ID3 rock")
+        self.job = self.make_draft(900)
+        self.job.write_json("plan.json", {"music": "uploaded", "music_start": None})
+
+    def buttons(self, fields):
+        return [b for row in json.loads(fields["reply_markup"])["inline_keyboard"] for b in row]
+
+    async def ask_part(self):
+        before = len(self.fake.calls)
+        self.fake.press(OWNER, f"mus:{self.job.id}", 900)
+        _, (_, fields, _) = await self.said("בחר מוזיקה", after=before)
+        cut = next(b["callback_data"] for b in self.buttons(fields) if b["text"] == "✂️ איזה חלק מהשיר")
+        self.fake.press(OWNER, cut, fields["_mid"])
+        _, (_, fields, _) = await self.said("מאיפה להתחיל", after=before)
+        return fields
+
+    async def test_loudest_button(self):
+        fields = await self.ask_part()
+        loud = next(b["callback_data"] for b in self.buttons(fields) if b["text"] == "🔥 החלק הכי חזק")
+        self.fake.press(OWNER, loud, fields.get("message_id") or 0)
+        await self.said("queued")
+        task = self.started[0]
+        self.assertEqual((task.job_id, task.music, task.music_start), (self.job.id, None, "loudest"))
+        self.assertTrue(task.music_only)
+
+    async def test_typed_time(self):
+        await self.ask_part()
+        self.fake.send_text(OWNER, "שלום")                 # not a time: asked again
+        await self.said("לא הבנתי את הזמן")
+        self.fake.send_text(OWNER, "1:20")
+        await self.said("queued")
+        self.assertEqual(self.started[0].music_start, 80.0)
+
+    async def test_no_part_button_without_music(self):
+        self.job.write_json("plan.json", {"music": ""})
+        self.fake.press(OWNER, f"mus:{self.job.id}", 900)
+        _, (_, fields, _) = await self.said("בחר מוזיקה")
+        self.assertNotIn("✂️ איזה חלק מהשיר", [b["text"] for b in self.buttons(fields)])
+
+    async def test_time_in_the_caption_of_a_reply(self):
+        self.fake.send_audio(OWNER, self.song, reply_to=900, title="Flow", caption="מ-1:05")
+        await self.said("queued")
+        task = self.started[0]
+        self.assertEqual((task.music, task.feedback), ("uploaded", ""))     # not an AI re-edit
+        self.assertEqual(json.loads((self.job.path / "music_upload.json").read_text())["start"], 65.0)
+
+    async def test_chorus_for_the_waiting_track(self):
+        self.fake.send_audio(OWNER, self.song, title="Flow", caption="פזמון")
+        _, (_, fields, _) = await self.said("החלק הכי חזק")
+        self.assertEqual(json.loads((self.music / "next" / "next.json").read_text())["start"], "loudest")
+        pick = next(b["callback_data"] for b in self.buttons(fields) if b["callback_data"].startswith("mt:"))
+        self.fake.press(OWNER, pick, fields["_mid"])
+        await self.said("queued")
+        self.assertEqual(json.loads((self.job.path / "music_upload.json").read_text()),
+                         {"name": "Flow", "start": "loudest"})
+
+
+class Offsets(unittest.TestCase):
+    def test_music_offset(self):
+        from bot.app import music_offset
+        self.assertEqual(music_offset("1:20"), 80.0)
+        self.assertEqual(music_offset("מ-0:45"), 45.0)
+        self.assertEqual(music_offset("מדקה 2:00"), 120.0)
+        self.assertEqual(music_offset("45 שניות"), 45.0)
+        self.assertEqual(music_offset("פזמון"), "loudest")
+        self.assertEqual(music_offset("החלק הכי חזק"), "loudest")
+        self.assertEqual(music_offset("מההתחלה", from_top=True), 0.0)
+        self.assertIsNone(music_offset("מההתחלה"))
+        self.assertIsNone(music_offset("תעשה את זה קצר יותר"))
+        self.assertIsNone(music_offset("ריל 1:20 עם כתוביות"))
+
+    def test_plan_value(self):
+        from pipeline.plan import music_start
+        self.assertEqual(music_start("loudest"), "loudest")
+        self.assertEqual(music_start("80"), 80.0)
+        self.assertEqual(music_start(-5), 0.0)
+        self.assertIsNone(music_start(None))
+        self.assertIsNone(music_start("soon"))
+        self.assertIsNone(music_start(float("nan")))
+
+    def test_loudest_window(self):
+        levels = [-40.0] * 40 + [-10.0] * 10 + [-40.0] * 20      # 0.5 s steps: loud from 20 s to 25 s
+        self.assertEqual(music.loudest_start(levels, 5.0), 20.0)
+        self.assertEqual(music.loudest_start(levels[:8], 5.0), 0.0)   # the track is shorter than the reel
+        self.assertEqual(music.loudest_start([float("-inf")] * 30, 5.0), 0.0)
+
+
 class DraftText(unittest.TestCase):
     def test_music_line(self):
         from bot.app import draft_text
         from bot.state import JobState
         text = draft_text(JobState("j", 1, caption="כיתוב"), {"duration": 20, "summary": "קטע", "music": "רגוע"})
         self.assertIn("קטע\n🎵 מוזיקה: רגוע", text)
+        self.assertNotIn("(מ-", text)
+        text = draft_text(JobState("j", 1), {"duration": 20, "music": "רגוע", "music_from": 80.2})
+        self.assertIn("🎵 מוזיקה: רגוע (מ-1:20)", text)
 
 
 if __name__ == "__main__":

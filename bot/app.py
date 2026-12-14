@@ -50,6 +50,11 @@ MUSIC_LINK = re.compile(r"https?://(?:[\w-]+\.)?(?:pixabay\.com/(?:[a-z]{2}/)?(?
                         r"|soundcloud\.com/|on\.soundcloud\.com/|music\.youtube\.com/)"
                         r"|https?://\S+\.(?:mp3|m4a|wav|flac|ogg|opus|aac)(?:[?#]\S*)?$", re.I)
 LIBRARY_WORD = re.compile(r"^\s*ל?ספרי(?:י)?ה\b[\s:,-]*")
+# where in a song to start: "1:20", "מ-1:20", "45", "45 שניות"; or the strongest part
+MUSIC_AT = re.compile(r"^\s*(?:(?:מ|מדקה|מהדקה|from)[\s-]*)?(?:(\d{1,2}):([0-5]\d)|(\d{1,4})(?:\s*(?:שניות|שנ'|s|sec))?)\s*$",
+                      re.IGNORECASE)
+MUSIC_LOUDEST = re.compile(r"^\s*(?:ה?חלק ה?(?:הכי )?חזק|ה?פזמון|ה?דרופ|loudest|chorus|drop|🔥)\s*$", re.IGNORECASE)
+MUSIC_FROM_TOP = re.compile(r"^\s*(?:מ?ה?התחלה|start|0)\s*$", re.IGNORECASE)
 STYLE_WORD = re.compile(r"^\s*סגנון\b[\s:,-]*")
 JOB_ID = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{6}$")
 TELEGRAM_VIDEO_LIMIT = 49_000_000   # the cloud Bot API refuses uploads over 50 MB
@@ -65,6 +70,11 @@ class Task:
     feedback: str = ""
     status_message_id: int | None = None
     music: str | None = None  # revise: only swap the music ("" none, "uploaded", a library name), no new AI plan
+    music_start: float | str | None = None   # revise: only change where the music starts (s or "loudest")
+
+    @property
+    def music_only(self) -> bool:
+        return self.music is not None or self.music_start is not None
 
 
 # ------------------------------------------------------------------------------- helpers
@@ -120,12 +130,36 @@ def clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
+def at_time(seconds: float) -> str:
+    s = int(round(seconds))
+    return f"{s // 60}:{s % 60:02d}"
+
+
+def music_offset(text: str, from_top: bool = False) -> float | str | None:
+    """"1:20" → 80, "45" → 45, "פזמון" → "loudest"; with from_top also "מההתחלה" → 0. Else None."""
+    if MUSIC_LOUDEST.match(text):
+        return music_lib.LOUDEST
+    if from_top and MUSIC_FROM_TOP.match(text):
+        return 0.0
+    m = MUSIC_AT.match(text)
+    if not m:
+        return None
+    if m.group(1):
+        return float(int(m.group(1)) * 60 + int(m.group(2)))
+    return float(m.group(3))
+
+
+def part_label(start: float | str) -> str:
+    return texts.LOUDEST_LABEL if start == music_lib.LOUDEST else texts.MUSIC_FROM.format(at=at_time(float(start))).strip(" ()")
+
+
 def draft_text(state: JobState, result: dict) -> str:
     rev = f" {state.revisions + 1}" if state.revisions else ""
     made = texts.MADE_IN.format(elapsed=result["made_in"]) if result.get("made_in") else ""
     summary = result.get("summary") or ""
     if result.get("music"):
-        summary = f"{summary}\n{texts.DRAFT_MUSIC.format(name=result['music'])}".strip()
+        part = texts.MUSIC_FROM.format(at=at_time(result["music_from"])) if result.get("music_from", 0) >= 0.5 else ""
+        summary = f"{summary}\n{texts.DRAFT_MUSIC.format(name=result['music'], part=part)}".strip()
     head = texts.DRAFT.format(rev=rev, duration=result.get("duration", 0), made=made,
                               summary=summary, caption="")
     return head + clip(state.caption or "(ריק)", CAPTION_LIMIT - len(head))
@@ -263,9 +297,12 @@ async def run_task(app: Application, task: Task) -> None:
                         log.warning("low-resolution note not sent: %s", exc)
                 result = await asyncio.to_thread(pipeline.draft, job, ps, instruction=state.instruction,
                                                  progress=progress)
-            elif task.music is not None:            # same edit, other music: no new AI plan
+            elif task.music_only:                    # same edit, other music / part of it: no new AI plan
                 plan = job.read_json("plan.json")
-                plan["music"] = task.music
+                if task.music is not None:
+                    plan["music"], plan["music_start"] = task.music, None   # a new track starts at its default
+                if task.music_start is not None:
+                    plan["music_start"] = task.music_start
                 result = await asyncio.to_thread(pipeline.draft, job, ps, instruction=state.instruction,
                                                  plan_override=plan, progress=progress)
             else:
@@ -289,7 +326,7 @@ async def run_task(app: Application, task: Task) -> None:
         return
     if task.kind == "revise":
         state.revisions += 1
-    if task.music is None:                 # a music swap keeps the caption, also one the owner edited
+    if not task.music_only:                # a music swap keeps the caption, also one the owner edited
         state.caption = result.get("caption", "")
     state.status = DRAFT
     state.save(jobs_dir)
@@ -526,6 +563,20 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             state.status, state.scheduled_at = QUEUED, None
             state.save(jobs_dir)
             await enqueue(context.application, Task(job_id, msg.chat_id, "revise", feedback=text), msg)
+        elif kind == "music_start":
+            start = music_offset(text, from_top=True)
+            if start is None:
+                context.bot_data["awaiting"][msg.chat_id] = pending   # ask again
+                await msg.reply_text(texts.MUSIC_PART_BAD)
+                return
+            if state.status not in (DRAFT, SCHEDULED):
+                await msg.reply_text(texts.BUSY)
+                return
+            cancel_schedule(context.application, job_id)
+            state.status, state.scheduled_at = QUEUED, None
+            state.save(jobs_dir)
+            status = await msg.reply_text(texts.MUSIC_PART_CHOSEN.format(part=part_label(start)))
+            await enqueue(context.application, Task(job_id, msg.chat_id, "revise", music_start=start), status)
         elif kind == "schedule":
             tz = _bs(context).timezone
             try:
@@ -639,17 +690,21 @@ def _clear(folder: Path, stem: str) -> None:
         old.unlink(missing_ok=True)
 
 
+def _next_info(folder: Path) -> dict:
+    try:
+        data = json.loads((folder / "next.json").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def _next_track(context) -> tuple[Path | None, str]:
     folder = _music_dir(context) / "next"
     files = [p for p in folder.glob("next.*") if p.suffix.lower() in music_lib.AUDIO_EXTENSIONS] \
         if folder.is_dir() else []
     if not files:
         return None, ""
-    try:
-        name = json.loads((folder / "next.json").read_text(encoding="utf-8")).get("name", "")
-    except (OSError, ValueError):
-        name = ""
-    return files[0], name or files[0].stem
+    return files[0], _next_info(folder).get("name") or files[0].stem
 
 
 def take_next_music(context, job: Job) -> bool:
@@ -661,7 +716,10 @@ def take_next_music(context, job: Job) -> bool:
     try:
         _clear(job.path, pipeline.UPLOAD_STEM)
         shutil.move(str(track), job.file(f"{pipeline.UPLOAD_STEM}{track.suffix.lower()}"))
-        job.write_json(f"{pipeline.UPLOAD_STEM}.json", {"name": name})
+        info = {"name": name}
+        if _next_info(track.parent).get("start") is not None:
+            info["start"] = _next_info(track.parent)["start"]
+        job.write_json(f"{pipeline.UPLOAD_STEM}.json", info)
         (track.parent / "next.json").unlink(missing_ok=True)
     except OSError as exc:
         log.warning("could not attach the waiting music: %s", exc)
@@ -728,12 +786,19 @@ async def on_music_link(context: ContextTypes.DEFAULT_TYPE, msg: Message, text: 
             pass
 
 
+def _track_info(name: str, start: float | str | None) -> dict:
+    return {"name": name} if start is None else {"name": name, "start": start}
+
+
 async def store_music(context: ContextTypes.DEFAULT_TYPE, msg: Message, caption: str, fetch,
                       link: str = "") -> bool:
     """Where a track goes: the library (caption "ספרייה <name>"), the draft the message replies to
     (re-edited with it), or the next reel. A reel's track lives in its job folder and goes with it."""
     jobs_dir = _jobs_dir(context)
     library = LIBRARY_WORD.match(caption)
+    start = None if library else music_offset(caption)      # "1:20" / "פזמון": which part of the song
+    if start is not None:
+        caption = ""
     replied = msg.reply_to_message
     state = _draft_for(jobs_dir, replied.message_id) if replied and not library else None
     if replied and not library and state is None:
@@ -777,7 +842,7 @@ async def store_music(context: ContextTypes.DEFAULT_TYPE, msg: Message, caption:
     if library:
         await msg.reply_text(texts.MUSIC_SAVED_LIBRARY.format(name=name))
     elif state is not None:
-        Job.open(jobs_dir, state.job_id).write_json(f"{pipeline.UPLOAD_STEM}.json", {"name": title})
+        Job.open(jobs_dir, state.job_id).write_json(f"{pipeline.UPLOAD_STEM}.json", _track_info(title, start))
         cancel_schedule(context.application, state.job_id)
         state.status, state.scheduled_at = QUEUED, None
         state.save(jobs_dir)
@@ -785,9 +850,10 @@ async def store_music(context: ContextTypes.DEFAULT_TYPE, msg: Message, caption:
                 Task(state.job_id, msg.chat_id, "revise", music=music_lib.UPLOADED))
         await enqueue(context.application, task, msg)
     else:
-        (folder / "next.json").write_text(json.dumps({"name": title}, ensure_ascii=False), encoding="utf-8")
+        (folder / "next.json").write_text(json.dumps(_track_info(title, start), ensure_ascii=False), encoding="utf-8")
         drafts = open_drafts(jobs_dir)
-        await msg.reply_text(texts.MUSIC_WHERE.format(name=title) if drafts else texts.MUSIC_SAVED_NEXT.format(name=title),
+        part = f" ({part_label(start)})" if start is not None else ""
+        await msg.reply_text((texts.MUSIC_WHERE if drafts else texts.MUSIC_SAVED_NEXT).format(name=title, part=part),
                              reply_markup=where_keyboard(drafts, _bs(context).timezone))
     return True
 
@@ -834,8 +900,8 @@ def categories_keyboard() -> list[list[InlineKeyboardButton]]:
     return [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
 
 
-def music_menu(job_id: str, tracks: list, has_upload: bool) -> InlineKeyboardMarkup:
-    rows = []
+def music_menu(job_id: str, tracks: list, has_upload: bool, has_music: bool = False) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(texts.BTN_MUSIC_PART, callback_data=f"mcut:{job_id}")]] if has_music else []
     for i, t in enumerate(tracks[:MAX_MENU_TRACKS]):
         tag = _tag(t.name)
         rows.append([InlineKeyboardButton(f"✅ {t.name}", callback_data=f"ms:{job_id}:{i}:{tag}"),
@@ -852,6 +918,22 @@ def music_menu(job_id: str, tracks: list, has_upload: bool) -> InlineKeyboardMar
 MAX_MENU_TRACKS = 30
 
 
+def part_keyboard(job_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(texts.BTN_FROM_TOP, callback_data=f"mpt:{job_id}:0"),
+         InlineKeyboardButton(texts.BTN_LOUDEST, callback_data=f"mpt:{job_id}:L")],
+        [InlineKeyboardButton(at_time(s), callback_data=f"mpt:{job_id}:{s}") for s in (30, 60, 90)],
+        [InlineKeyboardButton(texts.BTN_CLOSE, callback_data="mx")],
+    ])
+
+
+def _plan_music(job: Job) -> str:
+    try:
+        return str(job.read_json("plan.json").get("music") or "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
 async def on_music_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     action, *rest = (query.data or "").split(":")
@@ -866,6 +948,9 @@ async def on_music_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return t if _tag(t.name) == tag else None
 
     if action == "mx":
+        awaiting = context.bot_data["awaiting"]
+        if awaiting.get(query.message.chat_id, ("",))[0] == "music_start":
+            awaiting.pop(query.message.chat_id, None)
         await query.answer()
         await query.message.delete()
         return
@@ -914,10 +999,30 @@ async def on_music_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if action == "mus":                                  # open the menu
         await query.answer()
         await query.message.reply_text(texts.MUSIC_MENU if tracks else texts.MUSIC_MENU_EMPTY,
-                                       reply_markup=music_menu(job_id, tracks, pipeline.uploaded_music(job) is not None),
+                                       reply_markup=music_menu(job_id, tracks, pipeline.uploaded_music(job) is not None,
+                                                               has_music=bool(_plan_music(job))),
                                        reply_parameters=reply_to(state.draft_message_id))
         return
-    if action == "ms":
+    if action == "mcut":                                 # ✂️ which part of the song
+        await query.answer()
+        if not _plan_music(job):
+            await query.edit_message_text(texts.MUSIC_PART_NONE)
+            return
+        context.bot_data["awaiting"][query.message.chat_id] = ("music_start", job_id)
+        await query.edit_message_text(texts.MUSIC_PART_ASK, reply_markup=part_keyboard(job_id))
+        return
+    start = None
+    choice: str | None = None
+    if action == "mpt":
+        start = music_lib.LOUDEST if rest[1:2] == ["L"] else music_offset(rest[1] if len(rest) > 1 else "", from_top=True)
+        if start is None:
+            await query.answer()
+            return
+        awaiting = context.bot_data["awaiting"]
+        if awaiting.get(query.message.chat_id) == ("music_start", job_id):
+            awaiting.pop(query.message.chat_id, None)
+        label = part_label(start)
+    elif action == "ms":
         track = track_at(*rest[1:3]) if len(rest) >= 3 else None
         if track is None:
             await query.answer(texts.MUSIC_MENU_STALE, show_alert=True)
@@ -945,9 +1050,10 @@ async def on_music_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     cancel_schedule(context.application, job_id)
     state.status, state.scheduled_at = QUEUED, None
     state.save(jobs_dir)
-    status = await context.bot.send_message(query.message.chat_id, texts.MUSIC_CHOSEN.format(name=label),
-                                            reply_parameters=reply_to(state.draft_message_id))
-    await enqueue(context.application, Task(job_id, query.message.chat_id, "revise", music=choice), status)
+    text = texts.MUSIC_PART_CHOSEN.format(part=label) if start is not None else texts.MUSIC_CHOSEN.format(name=label)
+    status = await context.bot.send_message(query.message.chat_id, text, reply_parameters=reply_to(state.draft_message_id))
+    await enqueue(context.application, Task(job_id, query.message.chat_id, "revise", music=choice, music_start=start),
+                  status)
 
 
 # ------------------------------------------------------------------------------- deploy
@@ -1110,7 +1216,7 @@ def build_app(settings: BotSettings, ps: pipeline_config.Settings) -> Applicatio
     app.add_handler(CommandHandler("deploy", cmd_deploy))
     app.add_handler(CommandHandler("version", cmd_version))
     app.add_handler(CallbackQueryHandler(on_deploy_button, pattern=r"^deploy:"))
-    app.add_handler(CallbackQueryHandler(on_music_button, pattern=r"^(mus|ms|mp|mn|mu|mx|mt|mk|ml|mc)(:|$)"))
+    app.add_handler(CallbackQueryHandler(on_music_button, pattern=r"^(mus|ms|mp|mn|mu|mx|mt|mk|ml|mc|mcut|mpt)(:|$)"))
     app.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, on_video))
     app.add_handler(MessageHandler(filters.AUDIO | filters.Document.AUDIO, on_audio))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))

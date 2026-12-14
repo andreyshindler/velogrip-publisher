@@ -102,9 +102,11 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
                                 words=words, interval=meta["contact_interval"], max_seconds=max_seconds,
                                 previous=previous if feedback else None, feedback=feedback,
                                 uploaded_music=uploaded is not None, tracks=tracks)
+    if plan_override is None and previous is not None and plan.music == previous.music and plan.music_start is None:
+        plan.music_start = previous.music_start          # a re-edit keeps the chosen part of the same track
     track, track_name = pick_music(plan, uploaded, settings, upload_name(job))
     if not track:
-        plan.music = ""
+        plan.music, plan.music_start = "", None
     job.write_json("plan.json", plan.to_dict())
     t_plan = time.monotonic()
 
@@ -114,12 +116,17 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
                                    has_audio=info.has_audio, framing=plan.framing, focus=plan.crop_focus,
                                    progress=_within(progress, "cut"), source=(info.width, info.height))
     bed = None
+    music_from = 0.0
     if track:
+        start = plan.music_start
+        if start is None and plan.music == music_mod.UPLOADED:
+            start = upload_start(job)                    # a time sent with the track ("1:20")
+        music_from = music_mod.resolve_start(track, start, duration)
         speech = []
         if info.has_audio and plan.original_volume > 0.05:   # duck only under speech that is heard
             speech = [piece for w in words for piece in plan.map_span(w.start, w.end)]
         bed = music_mod.prepare_track(track, job.file("music.m4a"), duration=duration, level=plan.music_volume,
-                                      speech=music_mod.speech_spans(speech))
+                                      speech=music_mod.speech_spans(speech), start=music_from)
     project = job.file("hf")
     compose.write_project(project, plan=plan, words=words, edit_mp4=job.file("edit.mp4"), duration=duration,
                           vendor_dir=settings.vendor_dir, assets_dir=settings.assets_dir, brand=settings.brand,
@@ -143,6 +150,7 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
         "caption": plan.full_caption(),
         "summary": plan.summary,
         "music": track_name,
+        "music_from": round(music_from, 1),
         "segments": [asdict(s) for s in plan.segments],
         "timing": {"plan": round(t_plan - t0, 1), "cut+compose": round(t_render - t_plan, 1),
                    "render": round(time.monotonic() - t_render, 1)},
@@ -164,6 +172,13 @@ def upload_name(job: Job) -> str:
         return str(job.read_json(f"{UPLOAD_STEM}.json").get("name") or "")
     except (OSError, ValueError):
         return ""
+
+
+def upload_start(job: Job) -> float | None:
+    try:
+        return plan_mod.music_start(job.read_json(f"{UPLOAD_STEM}.json").get("start"))
+    except (OSError, ValueError, AttributeError):
+        return None
 
 
 def pick_music(plan: EditPlan, uploaded: Path | None, settings: config.Settings,
@@ -190,6 +205,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--prompt", default="", help='instruction, e.g. "ריל של 20 שניות עם כתוביות"')
     ap.add_argument("--out", type=Path, help="where to copy the finished reel (default: jobs/out/<job>.mp4)")
     ap.add_argument("--music", type=Path, help="music file to mix under the footage")
+    ap.add_argument("--music-start", help='where in the music to start: seconds, "1:20" or "loudest"')
     ap.add_argument("--language", help="speech language for whisper (default he; 'auto' to detect)")
     ap.add_argument("--max-seconds", type=float, help="upper limit for the reel length")
     ap.add_argument("--editor", choices=["claude", "auto"], help="claude = AI edit (default), auto = no AI")
@@ -208,6 +224,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         with temporary_job(settings.jobs_dir, keep=args.keep) as job:
             prepare(job, args.source, settings, language=args.language, transcript=args.transcript)
+            if args.music and args.music_start:
+                start = args.music_start
+                if ":" in start:
+                    m, sec = start.split(":", 1)
+                    start = int(m) * 60 + float(sec)
+                job.write_json(f"{UPLOAD_STEM}.json", {"name": args.music.stem, "start": start})
             override = json.loads(args.plan.read_text(encoding="utf-8")) if args.plan else None
             result = draft(job, settings, instruction=args.prompt, music=args.music,
                            max_seconds=args.max_seconds, plan_override=override)

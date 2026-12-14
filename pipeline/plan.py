@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -45,6 +47,7 @@ class EditPlan:
     original_volume: float = 1.0
     music: str = ""                      # "" | "uploaded" (the owner's track) | a library track name
     music_volume: float = 0.5            # music level between sentences; lowered automatically under speech
+    music_start: float | str | None = None   # where in the track to start: seconds, "loudest", or None (default)
     ig_caption: str = ""
     hashtags: list[str] = field(default_factory=list)
     summary: str = ""
@@ -88,6 +91,22 @@ def _num(value: Any, default: float, lo: float, hi: float) -> float:
     except (TypeError, ValueError):
         return default
     return min(hi, max(lo, v))
+
+
+LOUDEST = "loudest"                   # = music.LOUDEST (plan.py does not import music)
+
+
+def music_start(value: Any) -> float | str | None:
+    """A plan's music start: seconds into the track (0–1 h), "loudest" (the strongest part), or None."""
+    if value == LOUDEST:
+        return LOUDEST
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return round(min(3600.0, max(0.0, v)), 2) if math.isfinite(v) else None
 
 
 def from_dict(data: dict, *, source_duration: float, max_seconds: float) -> EditPlan:
@@ -160,6 +179,7 @@ def from_dict(data: dict, *, source_duration: float, max_seconds: float) -> Edit
         original_volume=_num(data.get("original_volume"), 1.0, 0.0, 2.0),
         music=str(data.get("music") or "").strip()[:80],
         music_volume=_num(data.get("music_volume"), 0.5, 0.0, 1.5),
+        music_start=music_start(data.get("music_start")),
         ig_caption=str(data.get("ig_caption") or "").strip()[:2000],
         hashtags=[str(h).strip() for h in hashtags if str(h).strip()][:15],
         summary=str(data.get("summary") or "").strip(),
