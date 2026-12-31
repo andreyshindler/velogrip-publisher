@@ -38,11 +38,16 @@ def scenario(fake: FakeServices, clip: Path, jobs_dir: Path) -> None:
 
     mark = len(fake.calls)
     fake.send_video(OWNER, clip, caption="ריל קצר עם כתוביות")
+    fake.choose(OWNER, "lesson", after=mark)
+    board = fake.approve(OWNER, after=mark)
+    assert "תכנון הריל" in board and "1. " in board, board
+    assert any(m == "sendPhoto" and f.get("chat_id") for m, f, _ in fake.calls[mark:]), "no storyboard picture"
+    print("✓ pattern chosen, storyboard approved:", board.splitlines()[0])
     i, (_, draft1, files) = fake.wait_for(lambda m, f, _: m == "sendVideo", after=mark, timeout=900)
     assert files.get("video", 0) > 10_000, files
     assert "טיוטה" in draft1["caption"], draft1["caption"]
     stages = " ".join(fake.bot_texts(mark))
-    for stage in ("מוריד", "מרנדר", "מתוך 6", "▰"):
+    for stage in ("מוריד", "מרנדר", "מתוך 4", "מתוך 2", "▰"):
         assert stage in stages, stages
     assert "הוכנה ב-" in draft1["caption"] and "רינדור" in draft1["caption"], draft1["caption"]
     low_res = any("⚠️ הסרטון הגיע ב-" in t for t in fake.bot_texts(mark))
@@ -56,6 +61,7 @@ def scenario(fake: FakeServices, clip: Path, jobs_dir: Path) -> None:
     fake.press(OWNER, btn["re"], draft1["_mid"])
     said("מה לשנות", after=mark)
     fake.send_text(OWNER, "בלי כותרת בבקשה")
+    fake.approve(OWNER, after=mark)
     i, (_, draft2, _) = fake.wait_for(lambda m, f, _: m == "sendVideo", after=mark, timeout=900)
     assert "טיוטה 2" in draft2["caption"], draft2["caption"]
     fake.wait_for(lambda m, f, _: m == "editMessageReplyMarkup" and int(f["message_id"]) == draft1["_mid"], after=mark)
@@ -96,6 +102,7 @@ def scenario(fake: FakeServices, clip: Path, jobs_dir: Path) -> None:
     fake.send_voice(OWNER, voice, duration=6, reply_to=draft3["_mid"])
     _, (_, heard, _) = said("🎤 שמעתי", after=mark, timeout=300)
     assert len(heard["text"].splitlines()[1]) > 3, heard["text"]
+    fake.approve(OWNER, after=mark)
     i, (_, draft4, _) = fake.wait_for(lambda m, f, _: m == "sendVideo", after=mark, timeout=900)
     assert "טיוטה 4" in draft4["caption"], draft4["caption"]
     assert not list((jobs_dir / "voice").glob("*")), "the recording is deleted"
@@ -108,6 +115,15 @@ def scenario(fake: FakeServices, clip: Path, jobs_dir: Path) -> None:
     said("שלח את הכיתוב החדש", after=mark)
     fake.send_text(OWNER, "כיתוב חדש לבדיקה #mtb")
     said("הכיתוב עודכן", after=mark)
+
+    mark = len(fake.calls)                          # the cover picture of the reel
+    fake.press(OWNER, btn["cov"], draft2["_mid"])
+    _, (_, ask, _) = said("השער בפרופיל", after=mark)
+    choice = json.loads(ask["reply_markup"])["inline_keyboard"][0][1]["callback_data"]
+    fake.press(OWNER, choice, ask["_mid"])
+    said("🖼️ השער: השנייה", after=mark)
+    cover = json.loads((jobs_dir / job_id / "state.json").read_text())["cover"]
+    print(f"✓ cover chosen at {cover}s")
 
     mark = len(fake.calls)
     fake.press(OWNER, btn["sch"], draft2["_mid"])
@@ -133,6 +149,7 @@ def scenario(fake: FakeServices, clip: Path, jobs_dir: Path) -> None:
     assert "instagram.com/reel/" in done["text"], done["text"]
     container = fake.ig["containers"]["c1"]
     assert container["caption"] == "כיתוב חדש לבדיקה #mtb", container
+    assert container["thumb_offset"] == str(int(cover * 1000)), container
     assert fake.ig["uploads"]["c1"]["bytes"] > 10_000
     assert not (jobs_dir / job_id).exists(), "job folder should be deleted after publishing"
     print("✓ published:", done["text"].splitlines()[-1])

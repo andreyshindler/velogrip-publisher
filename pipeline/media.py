@@ -225,6 +225,22 @@ def _frame_filter(framing: str, focus: float, tag: str = "", source: tuple[int, 
     return chain
 
 
+def reel_point(x: float, y: float, framing: str, focus: float,
+               source: tuple[int, int] | None) -> tuple[float, float] | None:
+    """A point of the source picture (fractions) → where it lands in the 9:16 reel; None if cropped away."""
+    width, height = source or (WIDTH, HEIGHT)
+    if width <= 0 or height <= 0:
+        return None
+    if framing == "fit":
+        scale = min(WIDTH / width, HEIGHT / height)
+        return ((WIDTH - width * scale) / 2 + x * width * scale) / WIDTH, \
+               ((HEIGHT - height * scale) / 2 + y * height * scale) / HEIGHT
+    window_w, window_h = min(width, height * WIDTH / HEIGHT), min(height, width * HEIGHT / WIDTH)
+    rx = (x * width - (width - window_w) * focus) / window_w
+    ry = (y * height - (height - window_h) / 2) / window_h
+    return (rx, ry) if 0 <= rx <= 1 and 0 <= ry <= 1 else None
+
+
 def _crop_upscale(width: int, height: int) -> float:
     """How much the 9:16 window cut from a width x height picture is enlarged to reach 1080x1920."""
     if width <= 0 or height <= 0:
@@ -242,6 +258,14 @@ class Piece:
     framing: str = "crop"
     focus: float = 0.5
     transition: str = "cut"
+    speed: float = 1.0       # 0.5 = slow motion
+    freeze: float = 0.0      # seconds the last frame is held (silent)
+    mute: bool = False
+    picture: tuple[int, float, str, float] | None = None   # B-roll: (input, start, framing, focus)
+
+    @property
+    def length(self) -> float:
+        return (self.end - self.start) / self.speed + self.freeze
 
 
 TRANSITIONS = ("cut", "zoom", "flash", "fade")
@@ -328,37 +352,62 @@ def cut_pieces(inputs: Sequence[tuple[Path, bool, tuple[int, int] | None]], out:
     work = out.with_name(out.stem + "_pieces")
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
-    total = sum(pc.end - pc.start for pc in pieces)
+    total = sum(pc.length for pc in pieces)
     done, position = 0.0, 0.0
     names = []
     half: dict[int, bool] = {}
+
+    def seek(index: int, start: float, slow: bool) -> list:
+        """Input arguments that open a source at `start`."""
+        src = inputs[index][0]
+        if index not in half:
+            half[index] = half_decode_ok(Path(src))
+        # slow motion needs every frame: half of a 60 fps clip would stutter at half speed
+        skip = ["-skip_frame", "noref"] if half[index] and not slow else []
+        return [*skip, "-ss", f"{start:.3f}", "-i", src]
+
+    def continues(a: Piece, b: Piece) -> bool:
+        """b's sound carries straight on from a's (a shot split for B-roll): no fade between them."""
+        return (a.input == b.input and abs(a.end - b.start) < 0.005 and not (a.mute or b.mute)
+                and not a.freeze and a.speed == b.speed == 1.0)
+
     try:
         for i, pc in enumerate(pieces):
-            length = pc.end - pc.start
-            frames = round((position + length) * FPS) - round(position * FPS)
-            position += length
+            frames = round((position + pc.length) * FPS) - round(position * FPS)
+            position += pc.length
             if frames < 1:
                 continue
             seconds = frames / FPS
-            src, has_audio, size = inputs[pc.input]
+            _, has_audio, size = inputs[pc.input]
             fade = min(0.03, seconds / 4)
-            video = (f"[0:v]{_frame_filter(pc.framing, pc.focus, source=size)},fps={FPS},setsar=1"
-                     f"{transition_filter(pc.transition)},format=yuv420p,tpad=stop_mode=clone:stop=-1[v]")
-            audio_in = "[0:a:0]" if has_audio else "[1:a]"
-            audio = (f"{audio_in}aresample=48000,aformat=sample_fmts=s16:channel_layouts=stereo,apad,"
-                     f"atrim=0:{seconds:.6f},asetpts=PTS-STARTPTS,"
-                     f"afade=t=in:d={fade:.3f},afade=t=out:st={seconds - fade:.6f}:d={fade:.3f}[a]")
-            name = f"p{i:03d}.mov"
+            slow = pc.speed != 1.0
             cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error"]
             if progress is not None:
                 cmd += ["-progress", "pipe:1", "-nostats"]
-            if pc.input not in half:
-                half[pc.input] = half_decode_ok(Path(src))
-            if half[pc.input]:
-                cmd += ["-skip_frame", "noref"]
-            cmd += ["-ss", f"{pc.start:.3f}", "-i", src]
+            cmd += seek(pc.input, pc.start, slow)
+            extra = 1
             if not has_audio:
                 cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
+                extra = 2
+            framing, focus, pin, psize = pc.framing, pc.focus, "[0:v]", size
+            if pc.picture is not None:
+                index, start, framing, focus = pc.picture
+                cmd += seek(index, start, slow)
+                pin, psize = f"[{extra}:v]", inputs[index][2]
+            sound = (pc.end - pc.start) / pc.speed          # before the frozen tail
+            timing = ""
+            if slow or pc.freeze:       # stop the footage here, so that what follows is the held frame
+                timing = f"trim=duration={pc.end - pc.start:.6f},setpts=(PTS-STARTPTS)/{pc.speed:g},"
+            video = (f"{pin}{timing}{_frame_filter(framing, focus, source=psize)},fps={FPS},setsar=1"
+                     f"{transition_filter(pc.transition)},format=yuv420p,tpad=stop_mode=clone:stop=-1[v]")
+            audio_in = "[0:a:0]" if has_audio else "[1:a]"
+            effects = "".join([",volume=0" if pc.mute else "", f",atrim=0:{sound:.6f}" if slow or pc.freeze else ""])
+            fades = ([] if i and continues(pieces[i - 1], pc) else [f"afade=t=in:d={fade:.3f}"])
+            if not (i + 1 < len(pieces) and continues(pc, pieces[i + 1])):
+                fades.append(f"afade=t=out:st={seconds - fade:.6f}:d={fade:.3f}")
+            audio = (f"{audio_in}aresample=48000,aformat=sample_fmts=s16:channel_layouts=stereo{effects},apad,"
+                     f"atrim=0:{seconds:.6f},asetpts=PTS-STARTPTS{''.join(',' + f for f in fades)}[a]")
+            name = f"p{i:03d}.mov"
             cmd += ["-filter_complex", f"{video};{audio}", "-map", "[v]", "-map", "[a]",
                     "-frames:v", str(frames), "-t", f"{seconds:.6f}",
                     "-c:v", "libx264", "-preset", CUT_PRESET, "-crf", CUT_CRF, "-pix_fmt", "yuv420p",
@@ -376,6 +425,57 @@ def cut_pieces(inputs: Sequence[tuple[Path, bool, tuple[int, int] | None]], out:
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return probe(out).duration
+
+
+# Speech as it should sound on Instagram: rumble and wind cut, steady noise reduced, then one fixed gain to
+# the target loudness (a fixed gain, not a compressor: it cannot pump the wind up in the pauses).
+VOICE_FILTER = "highpass=f=100,highpass=f=100,afftdn=nr=15:nf=-30:tn=1"
+VOICE_LUFS = -14.0
+
+
+def clean_voice(video: Path, *, speech: bool) -> None:
+    """Clean the footage sound in place (the picture is copied). Without speech only the noise filter."""
+    chain = VOICE_FILTER
+    if speech:
+        report = run(["ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-i", video, "-vn",
+                      "-af", f"{VOICE_FILTER},ebur128=framelog=quiet", "-f", "null", "-"]).stderr
+        found = re.findall(r"I:\s+(-?\d+(?:\.\d+)?) LUFS", report)
+        if found and float(found[-1]) > -69:                 # -70 is ebur128's "nothing there"
+            gain = min(18.0, max(-6.0, VOICE_LUFS - float(found[-1])))
+            chain += f",volume={gain:.1f}dB,alimiter=limit=0.89:level=false"
+    out = video.with_name(video.stem + "_voice.mp4")
+    run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", video, "-map", "0:v", "-map", "0:a", "-c:v", "copy",
+         "-af", chain, "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", out])
+    out.replace(video)
+
+
+def frame(src: Path, out: Path, at: float, *, framing: str = "crop", focus: float = 0.5,
+          source: tuple[int, int] | None = None, label: str = "", arrow: tuple[float, float] | None = None) -> None:
+    """One small 9:16 picture of a moment as the reel will frame it (storyboard, cover choice)."""
+    vf = f"{_frame_filter(framing, focus, source=source)},scale=360:640"
+    if arrow is not None:                    # a marker where the arrow will point
+        x, y = arrow[0] * 360, arrow[1] * 640
+        vf += (f",drawtext=fontfile={LABEL_FONT}:text='▼':x={x:.0f}-tw/2:y={y:.0f}-th:fontsize=64:"
+               "fontcolor=0xFFD400:borderw=4:bordercolor=black")
+    if label:
+        vf += (f",drawtext=fontfile={LABEL_FONT}:text='{label}':x=10:y=10:fontsize=54:fontcolor=white:"
+               "box=1:boxcolor=black@0.7:boxborderw=12")
+    run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-ss", f"{max(0.0, at):.3f}", "-i", src, "-vf", vf,
+         "-frames:v", "1", "-q:v", "4", out])
+
+
+def grid(frames: Sequence[Path], out: Path, columns: int = 4) -> None:
+    """Several equal pictures as one, left to right, top to bottom."""
+    columns = min(columns, len(frames))
+    rows = math.ceil(len(frames) / columns)
+    cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error"]
+    for f in frames:
+        cmd += ["-i", f]
+    # pictures from different clips differ in pixel shape and format: concat needs them alike
+    graph = "".join(f"[{i}:v]setsar=1,format=yuv420p[f{i}];" for i in range(len(frames)))
+    graph += "".join(f"[f{i}]" for i in range(len(frames)))
+    graph += f"concat=n={len(frames)}:v=1:a=0,tile={columns}x{rows}:padding=8:margin=8:color=black[v]"
+    run(cmd + ["-filter_complex", graph, "-map", "[v]", "-frames:v", "1", "-q:v", "4", out])
 
 
 def composite(edit: Path, frames: Path, out: Path, *, duration: float, footage_volume: float,

@@ -59,6 +59,7 @@ class LocalServerFiles(unittest.IsolatedAsyncioTestCase):
         saved = self.volume / "file_0.mp4"
         saved.write_bytes(b"video" * 1000)
         self.fake.send_video(OWNER, saved, caption="ריל")
+        await asyncio.to_thread(self.fake.choose, OWNER)
         await self.said("queued")
         task = self.started[0]
         self.assertEqual(Path(task.source).read_bytes(), b"video" * 1000)

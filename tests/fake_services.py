@@ -149,6 +149,25 @@ class FakeServices:
                                        "from": {"id": user_id, "is_bot": False, "first_name": "Owner"},
                                        "message": msg}})
 
+    def choose(self, user_id: int, name: str = "free", after: int = 0, timeout: float = 30.0) -> None:
+        """Answer "which pattern?" (the question that follows new footage)."""
+        def asked(method, fields, _):
+            return f":{name}" in (fields.get("reply_markup") or "") and "tpl:" in fields["reply_markup"]
+        _, (_, fields, _) = self.wait_for(asked, timeout=timeout, after=after)
+        markup = json.loads(fields["reply_markup"])
+        data = next(b["callback_data"] for row in markup["inline_keyboard"] for b in row
+                    if b["callback_data"].startswith("tpl:") and b["callback_data"].endswith(f":{name}"))
+        self.press(user_id, data, fields["_mid"])
+
+    def approve(self, user_id: int, after: int = 0, timeout: float = 900.0) -> str:
+        """Press ✅ on the storyboard; returns its text."""
+        def board(method, fields, _):
+            return method == "sendMessage" and '"sb:' in (fields.get("reply_markup") or "")
+        _, (_, fields, _) = self.wait_for(board, timeout=timeout, after=after)
+        markup = json.loads(fields["reply_markup"])
+        self.press(user_id, markup["inline_keyboard"][0][0]["callback_data"], fields["_mid"])
+        return fields["text"]
+
     # ---- assertions ------------------------------------------------------------------------
     def wait_for(self, predicate, timeout: float = 600.0, after: int = 0):
         """Wait until a bot call (method, fields, files) at index >= after matches; return (index, call)."""
@@ -233,7 +252,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send({"ok": True, "result": {"file_id": fid, "file_unique_id": fid + "u",
                                                       "file_size": path.stat().st_size if path.exists() else 1,
                                                       "file_path": str(path) if fake.local_files else fid}})
-        if method in ("sendMessage", "sendVideo", "sendDocument", "sendAudio", "editMessageText",
+        if method in ("sendMessage", "sendVideo", "sendDocument", "sendAudio", "sendPhoto", "editMessageText",
                       "editMessageReplyMarkup"):
             chat_id = int(fields.get("chat_id") or 0)
             with fake.lock:
@@ -248,6 +267,8 @@ class _Handler(BaseHTTPRequestHandler):
                 msg["video"] = {"file_id": "out", "file_unique_id": "outu", "width": 1080, "height": 1920,
                                 "duration": 1}
                 msg["caption"] = fields.get("caption", "")
+            if method == "sendPhoto":
+                msg["photo"] = [{"file_id": "pic", "file_unique_id": "picu", "width": 1080, "height": 1920}]
             if method == "sendDocument":
                 msg["document"] = {"file_id": "doc", "file_unique_id": "docu"}
                 msg["caption"] = fields.get("caption", "")
@@ -260,7 +281,8 @@ class _Handler(BaseHTTPRequestHandler):
         parts = parts[1:] if parts and parts[0].startswith("v") else parts   # tolerate a version segment
         if verb == "POST" and parts[-1] == "media":
             cid = f"c{len(ig['containers']) + 1}"
-            ig["containers"][cid] = {"caption": params.get("caption"), "polls": 0, "media_type": params.get("media_type")}
+            ig["containers"][cid] = {"caption": params.get("caption"), "polls": 0, "media_type": params.get("media_type"),
+                                     "thumb_offset": params.get("thumb_offset")}
             return self._send({"id": cid})
         if verb == "POST" and parts[-1] == "media_publish":
             mid = f"m{len(ig['published']) + 1}"

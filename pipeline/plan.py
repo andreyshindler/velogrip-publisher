@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import math
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 from .transcribe import Word
 
 MIN_REEL = 3.0        # Instagram rejects reels shorter than 3 s
 MIN_SEGMENT = 0.6
+TEASER_MAX = 2.5      # seconds of silent action that may open the reel before the story
+OUTRO_SECONDS = 1.8   # the sign-off card: the last frame held, no sound
+MAX_FREEZE = 2.0
+# "sent": as filmed (sorted by source time, only the teaser first); "editor": the editor's order;
+# "manual": the owner's order from the storyboard
+ORDERS = ("sent", "editor", "manual")
+BADGES = ("cross", "check")
 
 
 class PlanError(ValueError):
@@ -23,10 +30,33 @@ class Segment:
     end: float
     focus: float | None = None     # this shot's crop position (0 left … 1 right); None = the plan's crop_focus
     transition: str = "cut"        # how the shot starts: cut | zoom (punch-in) | flash (white) | fade (from black)
+    teaser: bool = False           # the silent action shot that opens the reel
+    speed: float = 1.0             # 0.5 = slow motion (silent)
+    freeze: float = 0.0            # seconds the last frame is held
+    picture: float | None = None   # B-roll: this shot's sound, with the picture from that source time
+    badge: str = ""                # "cross" (the mistake) | "check" (the right way)
+    card: str = ""                 # a short takeaway on screen
+    arrow: list[float] | None = None   # [x, y] fractions of the source picture to point at
 
     @property
     def length(self) -> float:
+        """Seconds of footage."""
         return self.end - self.start
+
+    @property
+    def mute(self) -> bool:
+        return self.teaser or self.speed != 1.0
+
+    @property
+    def reel_length(self) -> float:
+        """Seconds on screen."""
+        return self.length / self.speed + self.freeze
+
+    @property
+    def plain(self) -> bool:
+        """Nothing but a cut of the footage: may be joined with a neighbour."""
+        return not (self.teaser or self.speed != 1.0 or self.freeze or self.picture is not None
+                    or self.badge or self.card or self.arrow)
 
 
 @dataclass
@@ -53,30 +83,39 @@ class EditPlan:
     ig_caption: str = ""
     hashtags: list[str] = field(default_factory=list)
     summary: str = ""
+    order: str = "sent"
+    outro: bool = False
+    cuts: list[float] = field(default_factory=list)   # several clips: where one ends and the next begins
 
     # ---- timeline -------------------------------------------------------------------------
     @property
     def duration(self) -> float:
-        return sum(s.length for s in self.segments)
+        return sum(s.reel_length for s in self.segments) + (OUTRO_SECONDS if self.outro else 0.0)
+
+    def timeline(self) -> list[tuple[Segment, float, float]]:
+        """Each segment with its start and end in reel time."""
+        out, offset = [], 0.0
+        for s in self.segments:
+            out.append((s, offset, offset + s.reel_length))
+            offset += s.reel_length
+        return out
 
     def to_output(self, t: float) -> float | None:
-        """Source time → reel time, or None if that moment was cut."""
-        offset = 0.0
-        for s in self.segments:
-            if s.start <= t <= s.end:
+        """Source time → reel time where that moment is heard, or None if it was cut (or is silent)."""
+        for s, offset, _ in self.timeline():
+            if not s.mute and s.start <= t <= s.end:
                 return offset + (t - s.start)
-            offset += s.length
         return None
 
     def map_span(self, start: float, end: float) -> list[tuple[float, float]]:
-        """A source-time span → the reel-time pieces of it that survived the cut."""
+        """A source-time span → the reel-time pieces of it that are heard."""
         out: list[tuple[float, float]] = []
-        offset = 0.0
-        for s in self.segments:
+        for s, offset, _ in self.timeline():
+            if s.mute:
+                continue
             lo, hi = max(start, s.start), min(end, s.end)
             if hi - lo > 0.05:
                 out.append((offset + lo - s.start, offset + hi - s.start))
-            offset += s.length
         return out
 
     def full_caption(self) -> str:
@@ -111,76 +150,145 @@ def music_start(value: Any) -> float | str | None:
     return round(min(3600.0, max(0.0, v)), 2) if math.isfinite(v) else None
 
 
-def _in_order(segs: list[Segment]) -> list[Segment]:
-    """The editor's order (several clips: the story, not the clock). A segment that overlaps one
-    already taken keeps only its longest free part; back-to-back pieces of the same shot are joined."""
+def _at_cut(t: float, cuts: list[float]) -> bool:
+    return any(abs(t - c) <= 0.05 for c in cuts)
+
+
+def _split(s: Segment, cuts: list[float]) -> list[Segment]:
+    """A shot never spans two clips, so that each can be moved or removed on its own."""
+    points = [c for c in cuts if s.start < c < s.end]
+    if not points or s.teaser:
+        return [s]
+    edges = [s.start, *points, s.end]
+    spans = [(a, b) for a, b in zip(edges, edges[1:]) if b - a >= 0.3]      # drop a sliver of the next clip
+    return [replace(s, start=round(a, 3), end=round(b, 3),
+                    transition=s.transition if i == 0 else "cut", card=s.card if i == 0 else "",
+                    freeze=s.freeze if i == len(spans) - 1 else 0.0, arrow=s.arrow if i == len(spans) - 1 else None,
+                    picture=None if s.picture is None else round(s.picture + a - s.start, 3))
+            for i, (a, b) in enumerate(spans)]
+
+
+def _in_order(segs: list[Segment], cuts: list[float]) -> list[Segment]:
+    """The given order (the editor's or the owner's, not the clock). A segment that overlaps one already
+    taken keeps only its longest free part; back-to-back plain pieces of the same shot are joined.
+    The teaser may show a moment that comes again later."""
     taken: list[Segment] = []
     for s in segs:
-        free = [(s.start, s.end)]
-        for t in taken:
-            nxt = []
-            for lo, hi in free:
-                if hi <= t.start or lo >= t.end:
-                    nxt.append((lo, hi))
-                else:
-                    nxt += [p for p in ((lo, t.start), (t.end, hi)) if p[1] - p[0] >= MIN_SEGMENT]
-            free = nxt
-        if not free:
-            continue
-        lo, hi = max(free, key=lambda p: p[1] - p[0])
-        s = Segment(lo, hi, s.focus, s.transition)
-        if taken and abs(taken[-1].end - s.start) <= 0.05 and taken[-1].focus == s.focus and s.transition == "cut":
-            taken[-1].end = s.end
+        if not s.teaser:
+            free = [(s.start, s.end)]
+            for t in taken:
+                if t.teaser:
+                    continue
+                nxt = []
+                for lo, hi in free:
+                    if hi <= t.start or lo >= t.end:
+                        nxt.append((lo, hi))
+                    else:
+                        nxt += [p for p in ((lo, t.start), (t.end, hi)) if p[1] - p[0] >= MIN_SEGMENT]
+                free = nxt
+            if not free:
+                continue
+            lo, hi = max(free, key=lambda p: p[1] - p[0])
+            s = replace(s, start=lo, end=hi)
+        prev = taken[-1] if taken else None
+        if (prev and prev.plain and s.plain and abs(prev.end - s.start) <= 0.05 and prev.focus == s.focus
+                and s.transition == "cut" and not _at_cut(s.start, cuts)):
+            prev.end = s.end
         else:
             taken.append(s)
     return taken
 
 
+def _as_filmed(segs: list[Segment], cuts: list[float]) -> list[Segment]:
+    """Source order. Plain segments that overlap or touch are joined; one with an effect stays itself and
+    gives up what an earlier one already shows. The teaser opens the reel."""
+    teaser = [s for s in segs if s.teaser][:1]
+    rest = sorted((s for s in segs if not s.teaser), key=lambda s: s.start)
+    merged: list[Segment] = []
+    for s in rest:
+        prev = merged[-1] if merged else None
+        if (prev and prev.plain and s.plain and prev.focus == s.focus and not _at_cut(s.start, cuts)
+                and (s.start < prev.end or (s.start <= prev.end + 0.05 and s.transition == "cut"))):
+            prev.end = max(prev.end, s.end)
+            continue
+        if prev and s.start < prev.end:
+            if s.end - prev.end < MIN_SEGMENT:
+                continue
+            s = replace(s, start=prev.end)
+        merged.append(s)
+    return teaser + merged
+
+
+def _segment(item: Any, source_duration: float) -> Segment | None:
+    try:
+        start, end = float(item["start"]), float(item["end"])
+    except (KeyError, TypeError, ValueError):
+        raise PlanError(f"bad segment: {item!r}")
+    start, end = max(0.0, start), min(source_duration, end)
+    teaser = bool(item.get("teaser"))
+    if teaser:
+        end = min(end, start + TEASER_MAX)
+    if end - start < MIN_SEGMENT:
+        return None
+    focus = item.get("focus")
+    focus = None if focus is None else _num(focus, 0.5, 0.0, 1.0)
+    transition = item.get("transition")
+    transition = transition if transition in ("zoom", "flash", "fade") else "cut"
+    speed = 0.5 if _num(item.get("speed"), 1.0, 0.0, 1.0) < 0.9 else 1.0
+    picture = item.get("picture")
+    if picture is not None:
+        picture = _num(picture, -1.0, -1.0, source_duration)
+        length = end - start
+        picture = None if picture < 0 or source_duration < length else round(min(picture, source_duration - length), 3)
+    arrow = item.get("arrow")
+    if isinstance(arrow, dict):
+        arrow = [arrow.get("x"), arrow.get("y")]
+    if isinstance(arrow, list) and len(arrow) == 2 and all(isinstance(v, (int, float)) for v in arrow):
+        arrow = [_num(arrow[0], 0.5, 0.0, 1.0), _num(arrow[1], 0.5, 0.0, 1.0)]
+    else:
+        arrow = None
+    badge = item.get("badge") if item.get("badge") in BADGES else ""
+    return Segment(round(start, 3), round(end, 3), focus, transition, teaser, speed,
+                   round(_num(item.get("freeze"), 0.0, 0.0, MAX_FREEZE), 2), picture, badge,
+                   str(item.get("card") or "").strip()[:40], arrow)
+
+
 def from_dict(data: dict, *, source_duration: float, max_seconds: float, keep_order: bool = False) -> EditPlan:
     """Build and sanitise a plan (from the LLM or from plan.json). Raises PlanError if unusable.
-    keep_order: segments stay in the given order (several clips); otherwise sorted and merged."""
+    The plan's `order` decides how segments are arranged; a plan without one follows keep_order
+    (True: as given; False: source order)."""
     if not isinstance(data, dict):
         raise PlanError("plan must be a JSON object")
     raw = data.get("segments") or []
     if not isinstance(raw, list) or not raw:
         raise PlanError("plan has no segments")
+    order = data.get("order") if data.get("order") in ORDERS else ("editor" if keep_order else "sent")
+    outro = bool(data.get("outro"))
 
-    segs: list[Segment] = []
-    for item in raw:
-        try:
-            start, end = float(item["start"]), float(item["end"])
-        except (KeyError, TypeError, ValueError):
-            raise PlanError(f"bad segment: {item!r}")
-        start, end = max(0.0, start), min(source_duration, end)
-        focus = item.get("focus") if isinstance(item, dict) else None
-        focus = None if focus is None else _num(focus, 0.5, 0.0, 1.0)
-        transition = item.get("transition") if isinstance(item, dict) else None
-        transition = transition if transition in ("zoom", "flash", "fade") else "cut"
-        if end - start >= MIN_SEGMENT:
-            segs.append(Segment(round(start, 3), round(end, 3), focus, transition))
+    segs = [s for s in (_segment(item, source_duration) for item in raw) if s]
     if not segs:
         raise PlanError("all segments are outside the video or too short")
+    for extra in [s for s in segs if s.teaser][1:]:     # one teaser; the others are ordinary shots
+        extra.teaser = False
 
-    if keep_order:
-        merged = _in_order(segs)
-    else:
-        segs.sort(key=lambda s: s.start)    # keep chronological order, merge overlaps
-        merged = [segs[0]]
-        for s in segs[1:]:
-            if s.start < merged[-1].end or (s.start <= merged[-1].end + 0.05 and s.transition == "cut"):
-                merged[-1].end = max(merged[-1].end, s.end)
-            else:
-                merged.append(s)
+    cuts = sorted(_num(c, 0.0, 0.0, source_duration) for c in data.get("cuts") or [])
+    cuts = [c for c in cuts if 0 < c < source_duration]
+    segs = [part for s in segs for part in _split(s, cuts)]
+    merged = _as_filmed(segs, cuts) if order == "sent" else _in_order(segs, cuts)
 
+    limit = max_seconds - (OUTRO_SECONDS if outro else 0.0)
     total, trimmed = 0.0, []                # enforce the max length by trimming the tail
     for s in merged:
-        room = max_seconds - total
+        room = limit - total
         if room < MIN_SEGMENT:
             break
-        if s.length > room:
-            s = Segment(s.start, round(s.start + room, 3), s.focus, s.transition)
+        if s.reel_length > room:
+            length = (room - s.freeze) * s.speed
+            if length < MIN_SEGMENT:
+                break
+            s = replace(s, end=round(s.start + length, 3))
         trimmed.append(s)
-        total += s.length
+        total += s.reel_length
     if total < MIN_REEL:
         raise PlanError(f"reel would be {total:.1f}s; Instagram needs at least {MIN_REEL:.0f}s")
 
@@ -218,6 +326,9 @@ def from_dict(data: dict, *, source_duration: float, max_seconds: float, keep_or
         ig_caption=str(data.get("ig_caption") or "").strip()[:2000],
         hashtags=[str(h).strip() for h in hashtags if str(h).strip()][:15],
         summary=str(data.get("summary") or "").strip(),
+        order=order,
+        outro=outro,
+        cuts=cuts,
     )
 
 

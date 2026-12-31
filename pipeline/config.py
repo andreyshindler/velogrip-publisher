@@ -52,6 +52,7 @@ class Settings:
     render_quality: str
     render_mode: str      # "overlay": Chrome paints only the graphics, ffmpeg puts them on the footage; "full"
     max_seconds: float
+    voice_clean: bool = True   # wind noise reduced and speech brought to a steady loudness
     brand: dict = field(default_factory=dict)
 
     @property
@@ -91,5 +92,6 @@ def load() -> Settings:
         render_quality=_env("RENDER_QUALITY", "looks"),
         render_mode=_env("RENDER_MODE", "overlay").strip().lower(),
         max_seconds=_env_float("REEL_MAX_SECONDS", 90.0),
+        voice_clean=_env("VOICE_CLEAN", "1").strip().lower() not in ("0", "false", "no", "off"),
         brand=brand,
     )

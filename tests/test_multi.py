@@ -94,7 +94,7 @@ class Brief(unittest.TestCase):
                                 words=[Word(1, 1.5, "יאללה")], interval=1, max_seconds=60, clips=CLIPS)
         self.assertIn("clip 2: timeline 10.0–30.0s", p)
         self.assertIn("`contact_2.jpg`", p)
-        self.assertIn("IN THE ORDER THEY PLAY", p)
+        self.assertIn("listed in the order they play", p)
         self.assertNotIn("in chronological order", p)
         self.assertNotIn("contact.jpg`", p)
         self.assertIn('"focus": 0.6', p)
@@ -106,7 +106,7 @@ class Brief(unittest.TestCase):
         p = editor.build_prompt(instruction="", info=MediaInfo(30, 1080, 1920, 30, True, "h264", "yuv420p", "aac"),
                                 words=[], interval=1, max_seconds=60)
         self.assertIn("## Source clip", p)
-        self.assertIn("in chronological order", p)
+        self.assertIn("ORDER: the owner wants", p)
 
 
 class Gathering(BotCase):
@@ -121,6 +121,7 @@ class Gathering(BotCase):
     async def test_album_becomes_one_reel(self):
         for i in range(3):
             self.fake.send_video(OWNER, self.clip, caption="ריל מכל הקליפים" if i == 0 else "", album="alb1")
+        await asyncio.to_thread(self.fake.choose, OWNER)
         await self.said("queued")
         self.assertEqual(len(self.started), 1)
         task = self.started[0]
@@ -141,6 +142,7 @@ class Gathering(BotCase):
         self.fake.send_text(OWNER, "https://example.com/v/3.mp4")
         await self.said("📥 3 סרטונים")
         self.fake.send_text(OWNER, "סיימתי")
+        await asyncio.to_thread(self.fake.choose, OWNER)
         await self.said("queued")
         task = self.started[0]
         self.assertEqual(len(task.sources), 3)
@@ -148,7 +150,9 @@ class Gathering(BotCase):
         state = json.loads((self.jobs / task.job_id / "state.json").read_text())
         self.assertEqual(state["instruction"], "ריל של 30 שניות\nתתחיל מהקפיצה")
         # gathering is over: the next video is an ordinary reel again
+        mark = len(self.fake.calls)
         self.fake.send_video(OWNER, self.clip)
+        await asyncio.to_thread(self.fake.choose, OWNER, "free", mark)
         await asyncio.to_thread(self.fake.wait_for, lambda m, f, _: len(self.started) == 2, 10)
         self.assertEqual(self.started[1].sources, [])
 

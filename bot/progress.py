@@ -27,6 +27,9 @@ log = logging.getLogger(__name__)
 
 NEW = ("download", "transcribe", "frames", "plan", "cut", "render")
 REVISE = ("plan", "cut", "render")
+PLAN_NEW = ("download", "transcribe", "frames", "plan")   # up to the storyboard
+PLAN = ("plan",)
+RENDER = ("cut", "render")                                # after the storyboard was approved
 STYLE = ("download", "transcribe", "frames")   # analysing a reference reel
 
 # Seconds each step takes on a small CPU-only VPS, until real jobs have been timed.

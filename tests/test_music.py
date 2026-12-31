@@ -170,6 +170,7 @@ class MusicBot(BotCase):
         self.fake.send_text(OWNER, "/music")
         await self.said("מחכה לריל הבא: Flow")
         self.fake.send_text(OWNER, "ריל קצר https://youtu.be/xyz")
+        await asyncio.to_thread(self.fake.choose, OWNER)
         await self.said("queued")
         task = self.started[0]
         job_dir = self.jobs / task.job_id
@@ -247,6 +248,7 @@ class MusicLinks(BotCase):
 
     async def test_instruction_with_a_video_link_is_a_reel(self):
         self.fake.send_text(OWNER, "מוזיקה אנרגטית, ריל קצר https://youtu.be/ride")
+        await asyncio.to_thread(self.fake.choose, OWNER)
         await self.said("queued")
         self.assertEqual((self.started[0].kind, self.started[0].source), ("new", "https://youtu.be/ride"))
         self.assertEqual(self.urls, [])
@@ -272,6 +274,7 @@ class MusicLinks(BotCase):
 
     async def test_bare_video_links_are_reels(self):
         self.fake.send_text(OWNER, "https://youtu.be/ride")
+        await asyncio.to_thread(self.fake.choose, OWNER)
         await self.said("queued")
         self.assertEqual(self.urls, [])
 

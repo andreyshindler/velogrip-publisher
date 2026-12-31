@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 import os
 import shutil
 from dataclasses import dataclass
@@ -11,7 +12,7 @@ from pathlib import Path
 
 from . import align
 from .media import HEIGHT, WIDTH, PipelineError
-from .plan import EditPlan
+from .plan import OUTRO_SECONDS, EditPlan
 from .transcribe import Word, to_lines
 
 
@@ -108,7 +109,51 @@ body { font-family: "Heebo", sans-serif; }
 .brand.tag { font-weight: 800; font-size: 34px; color: #fff; opacity: .9;
   text-shadow: 0 3px 10px rgba(0,0,0,.6); direction: ltr; }
 .brand.logo { top: 110px; height: 96px; width: auto; opacity: .92; }
+.card { inset: auto; left: 90px; right: 90px; top: 600px; text-align: center; }
+.card .box {
+  display: inline-block; max-width: 900px; padding: 18px 34px 22px; border-radius: 18px;
+  background: rgba(0,0,0,.78); color: #fff; border-bottom: 10px solid %(accent)s;
+  font-weight: 900; font-size: 66px; line-height: 1.15; text-align: center;
+}
+.badge { inset: auto; top: 200px; left: 60px; width: 180px; height: 180px; }
+.badge svg, .arrow svg { display: block; filter: drop-shadow(0 8px 16px rgba(0,0,0,.5)); }
+.outro {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 36px;
+  background: rgba(0,0,0,.72); text-align: center; padding: 0 80px;
+}
+.outro .big { font-weight: 900; font-size: 118px; line-height: 1.1; color: %(accent)s; }
+.outro .small { font-weight: 800; font-size: 52px; color: #fff; direction: ltr; }
 """
+
+BADGE = {
+    "cross": ('#E5342A', '<path d="M62 62 L118 118 M118 62 L62 118"/>'),
+    "check": ('#1FA855', '<path d="M54 94 L80 120 L128 66"/>'),
+}
+
+
+def _badge_svg(kind: str) -> str:
+    colour, shape = BADGE[kind]
+    return (f'<svg width="180" height="180" viewBox="0 0 180 180"><circle cx="90" cy="90" r="82" fill="{colour}" '
+            f'stroke="#fff" stroke-width="10"/><g fill="none" stroke="#fff" stroke-width="20" '
+            f'stroke-linecap="round" stroke-linejoin="round">{shape}</g></svg>')
+
+
+def _arrow_svg(x: float, y: float, colour: str) -> str:
+    """A full-frame picture with one arrow ending at the point (x, y as fractions of the frame), coming
+    from whichever side has room."""
+    tx, ty = min(WIDTH - 30, max(30, x * WIDTH)), min(HEIGHT - 30, max(30, y * HEIGHT))
+    dx = -1 if tx > WIDTH / 2 else 1
+    dy = -1 if ty > 520 else 1
+    sx, sy = tx + dx * 260, ty + dy * 300
+    length = math.hypot(sx - tx, sy - ty)
+    ux, uy = (sx - tx) / length, (sy - ty) / length
+    bx, by = tx + ux * 90, ty + uy * 90                       # where the head meets the shaft
+    head = (f"{tx:.0f},{ty:.0f} {bx - uy * 55:.0f},{by + ux * 55:.0f} {bx + uy * 55:.0f},{by - ux * 55:.0f}")
+    return (f'<svg width="{WIDTH}" height="{HEIGHT}" viewBox="0 0 {WIDTH} {HEIGHT}">'
+            f'<path d="M{sx:.0f} {sy:.0f} L{bx:.0f} {by:.0f}" stroke="#000" stroke-width="46" stroke-linecap="round"/>'
+            f'<polygon points="{head}" fill="{colour}" stroke="#000" stroke-width="12" stroke-linejoin="round"/>'
+            f'<path d="M{sx:.0f} {sy:.0f} L{bx:.0f} {by:.0f}" stroke="{colour}" stroke-width="28" '
+            f'stroke-linecap="round"/></svg>')
 
 
 def _attrs(**kw) -> str:
@@ -116,12 +161,14 @@ def _attrs(**kw) -> str:
 
 
 def build_html(plan: EditPlan, lines: list[Line], duration: float, brand: dict, *, has_logo: bool,
-               music: str | None, overlay: bool = False) -> str:
+               music: str | None, overlay: bool = False,
+               arrows: dict[int, tuple[float, float]] | None = None) -> str:
     """overlay=True: only the graphics (captions, hook, handle) on a transparent page; the footage and the
     sound are put under them by ffmpeg (media.composite), which is ~2x faster than Chrome painting video."""
     accent = brand.get("accent", "#FFD400")
     css = CSS % {"w": WIDTH, "h": HEIGHT, "text": brand.get("text", "#FFFFFF"),
                  "stroke": brand.get("stroke", "#000000"), "hook_bg": brand.get("hook_background", accent),
+                 "accent": accent,
                  "hook_text": brand.get("hook_text", "#000000")}
     d = f"{duration:.3f}"
     body: list[str] = []
@@ -167,6 +214,37 @@ def build_html(plan: EditPlan, lines: list[Line], duration: float, brand: dict, 
         body.append(f'<div {_attrs(id="brand", **{"class": "clip brand tag"}, data_start="0", data_duration=d, data_track_index="4")}>'
                     f'{html.escape(brand["handle"])}</div>')
 
+    def clip_div(ident: str, classes: str, start: float, end: float, track: int, inner: str) -> None:
+        attrs = _attrs(id=ident, **{"class": f"clip {classes}"}, data_start=f"{start:.3f}",
+                       data_duration=f"{end - start:.3f}", data_track_index=str(track))
+        body.append(f"<div {attrs}>{inner}</div>")
+
+    for i, (seg, start, end) in enumerate(plan.timeline()):
+        end = min(end, duration)
+        if end - start < 0.3:
+            continue
+        if seg.card:
+            clip_div(f"card{i}", "card", start, end, 5, f'<span class="box" dir="auto">{html.escape(seg.card)}</span>')
+            js.append(f'tl.from("#card{i} .box", {{y: 60, opacity: 0, duration: 0.25, ease: "power2.out"}}, {start:.3f});')
+        if seg.badge in BADGE:
+            clip_div(f"badge{i}", "badge", start, end, 6, _badge_svg(seg.badge))
+            js.append(f'tl.from("#badge{i} svg", {{scale: 0.2, opacity: 0, duration: 0.3, ease: "back.out(2.5)"}}, {start:.3f});')
+        point = (arrows or {}).get(i)
+        if point:
+            held = min(seg.freeze, end - start)
+            from_ = end - held if held >= 0.3 else start          # on the frozen frame when there is one
+            clip_div(f"arrow{i}", "arrow", from_, end, 7, _arrow_svg(point[0], point[1], accent))
+            js.append(f'tl.from("#arrow{i} svg", {{opacity: 0, duration: 0.2}}, {from_:.3f});')
+
+    if plan.outro and duration > OUTRO_SECONDS:
+        start = duration - OUTRO_SECONDS
+        text = brand.get("outro_text") or "ונפגש בשבילים"
+        clip_div("outro", "outro", start, duration, 8,
+                 f'<div class="big" dir="auto">{html.escape(text)}</div>'
+                 f'<div class="small">{html.escape(brand.get("handle", ""))}</div>')
+        js.append(f'tl.from("#outro", {{opacity: 0, duration: 0.3}}, {start:.3f});')
+        js.append(f'tl.from("#outro .big", {{scale: 0.7, duration: 0.35, ease: "back.out(2)"}}, {start:.3f});')
+
     js.append(f"tl.set({{}}, {{}}, {d});  // timeline spans the whole reel")
     return f"""<!doctype html>
 <html lang="he" data-resolution="portrait">
@@ -200,7 +278,7 @@ def _link_or_copy(src: Path, dst: Path) -> None:
 
 def write_project(project: Path, *, plan: EditPlan, words: list[Word], edit_mp4: Path, duration: float,
                   vendor_dir: Path, assets_dir: Path, brand: dict, music: Path | None = None,
-                  overlay: bool = False) -> Path:
+                  overlay: bool = False, arrows: dict[int, tuple[float, float]] | None = None) -> Path:
     """Create project/index.html with everything it needs next to it. Returns the index.html path."""
     if project.exists():
         shutil.rmtree(project)
@@ -225,6 +303,7 @@ def write_project(project: Path, *, plan: EditPlan, words: list[Word], edit_mp4:
 
     lines = caption_lines(plan, words, duration)
     index = project / "index.html"
-    index.write_text(build_html(plan, lines, duration, brand, has_logo=has_logo, music=music_name, overlay=overlay), encoding="utf-8")
+    index.write_text(build_html(plan, lines, duration, brand, has_logo=has_logo, music=music_name, overlay=overlay,
+                                arrows=arrows), encoding="utf-8")
     (project / "meta.json").write_text(json.dumps({"id": "reel", "name": "reel"}), encoding="utf-8")
     return index

@@ -30,18 +30,20 @@ from telegram.ext import (Application, ApplicationBuilder, ApplicationHandlerSto
 from pipeline import config as pipeline_config
 from pipeline import download as pipeline_download
 from pipeline import media
+from pipeline import templates
 from pipeline import music as music_lib
 from pipeline import reference
 from pipeline import run as pipeline
 from pipeline import transcribe as transcribe_lib
 from pipeline import vocab as vocab_lib
 from pipeline.jobs import Job
-from pipeline.publish import IGConfig, PublishError, publish_reel
+from pipeline.publish import IGConfig, PublishError, account, publish_reel
 
-from . import deploy, texts
-from .progress import NEW, REVISE, STYLE, Timings, Tracker, clock
+from . import deploy, prefs, texts
+from .progress import NEW, PLAN, PLAN_NEW, RENDER, REVISE, STYLE, Timings, Tracker, clock
 from .config import BotSettings, load
-from .state import DRAFT, FAILED, PUBLISHING, QUEUED, SCHEDULED, WORKING, JobState, all_states
+from .state import (CHOOSING, DRAFT, FAILED, PUBLISHING, QUEUED, REVIEW, SCHEDULED, WORKING, JobState,
+                    all_states)
 from .timeparse import ScheduleError, describe, parse_when
 
 log = logging.getLogger("bot")
@@ -71,7 +73,7 @@ CAPTION_LIMIT = 1024
 class Task:
     job_id: str
     chat_id: int
-    kind: str                 # "new" | "revise" | "style" (analyse a reference reel, nothing is published)
+    kind: str                 # "new" | "revise" | "render" (approved shots) | "style" (analyse a reference reel)
     source: str = ""
     feedback: str = ""
     status_message_id: int | None = None
@@ -113,7 +115,8 @@ def draft_keyboard(job_id: str, scheduled: bool = False) -> InlineKeyboardMarkup
         [InlineKeyboardButton(texts.BTN_CAPTION, callback_data=f"cap:{job_id}"),
          InlineKeyboardButton(texts.BTN_REEDIT, callback_data=f"re:{job_id}")],
         [InlineKeyboardButton(texts.BTN_MUSIC, callback_data=f"mus:{job_id}"),
-         InlineKeyboardButton(texts.BTN_SUBS, callback_data=f"subs:{job_id}"),
+         InlineKeyboardButton(texts.BTN_SUBS, callback_data=f"subs:{job_id}")],
+        [InlineKeyboardButton(texts.BTN_COVER, callback_data=f"cov:{job_id}"),
          InlineKeyboardButton(texts.BTN_DELETE, callback_data=f"del:{job_id}")],
     ])
 
@@ -302,6 +305,25 @@ async def worker(app: Application) -> None:
             queue.task_done()
 
 
+def _stages(task: Task, preview: bool) -> tuple[str, ...]:
+    if task.kind == "new":
+        return PLAN_NEW if preview else NEW
+    if task.kind == "render":
+        return RENDER
+    return PLAN if preview else REVISE
+
+
+def _keep_plan(job: Job) -> None:
+    """Before a draft is re-planned: remember its plan, for when the new one is cancelled."""
+    if job.file("draft.mp4").exists() and not job.file("plan_prev.json").exists() and job.file("plan.json").exists():
+        shutil.copyfile(job.file("plan.json"), job.file("plan_prev.json"))
+
+
+def _restore_plan(job: Job) -> None:
+    if job.file("plan_prev.json").exists():
+        job.file("plan_prev.json").replace(job.file("plan.json"))
+
+
 async def run_task(app: Application, task: Task) -> None:
     jobs_dir = _jobs_dir(app)
     state = JobState.load(jobs_dir, task.job_id)
@@ -310,10 +332,12 @@ async def run_task(app: Application, task: Task) -> None:
     job = Job.open(jobs_dir, task.job_id)
     state.status = WORKING
     state.save(jobs_dir)
-    tracker, progress = _tracked(app, task.chat_id, task.status_message_id,
-                                 NEW if task.kind == "new" else REVISE)
+    preview = task.kind in ("new", "revise") and not task.quick and prefs.preview()
+    tracker, progress = _tracked(app, task.chat_id, task.status_message_id, _stages(task, preview))
     redraw = asyncio.create_task(_redraw(app, task.chat_id, task.status_message_id, tracker))
     ps = _ps(app)
+    plan_kw = dict(instruction=state.instruction, order=state.order, template=state.template,
+                   pattern=prefs.pattern(), plan_only=preview, progress=progress)
     try:
         try:
             if task.kind == "new":
@@ -327,8 +351,10 @@ async def run_task(app: Application, task: Task) -> None:
                         await app.bot.send_message(task.chat_id, warning)
                     except TelegramError as exc:
                         log.warning("low-resolution note not sent: %s", exc)
+                result = await asyncio.to_thread(pipeline.draft, job, ps, **plan_kw)
+            elif task.kind == "render":              # the shots the owner approved
                 result = await asyncio.to_thread(pipeline.draft, job, ps, instruction=state.instruction,
-                                                 progress=progress)
+                                                 plan_override=job.read_json("plan.json"), progress=progress)
             elif task.captions is not None:          # same edit, the owner's caption text: no new AI plan
                 plan = pipeline.with_caption_rows(job, ps, task.captions)
                 result = await asyncio.to_thread(pipeline.draft, job, ps, instruction=state.instruction,
@@ -342,39 +368,252 @@ async def run_task(app: Application, task: Task) -> None:
                 result = await asyncio.to_thread(pipeline.draft, job, ps, instruction=state.instruction,
                                                  plan_override=plan, progress=progress)
             else:
-                result = await asyncio.to_thread(pipeline.draft, job, ps, instruction=state.instruction,
-                                                 feedback=task.feedback, progress=progress)
+                if preview:
+                    _keep_plan(job)
+                result = await asyncio.to_thread(pipeline.draft, job, ps, feedback=task.feedback, **plan_kw)
         finally:
             redraw.cancel()
     except Exception as exc:
         log.exception("pipeline failed for %s", task.job_id)
-        error = clip(str(exc), 800)
-        if task.kind == "new":
-            job.cleanup()
-            await set_status(app.bot, task.chat_id, task.status_message_id, texts.PIPELINE_FAILED.format(error=error))
-        else:
-            state.status = DRAFT
-            state.save(jobs_dir)
-            await set_status(app.bot, task.chat_id, task.status_message_id, texts.REVISE_FAILED.format(error=error))
+        await task_failed(app, task, state, job, clip(str(exc), 800))
         return
 
     if JobState.load(jobs_dir, task.job_id) is None:   # deleted while rendering
         return
-    if task.kind == "revise":
-        state.revisions += 1
-    if not task.quick:                     # a music swap / text fix keeps the caption, also one the owner edited
-        state.caption = result.get("caption", "")
-    state.status = DRAFT
-    state.save(jobs_dir)
-    result["made_in"] = clock(time.monotonic() - tracker.started)
-    result["steps"] = steps_line(tracker.durations())
-    if not task.quick:                         # a music swap / text fix skips the AI plan: not a usual job
-        Timings().learn(tracker.durations())   # the next progress bar is paced by how long this one took
-    await send_draft(app, state, result)
+    if preview:                                       # stop here: the owner checks the shots
+        state.took = tracker.durations()
+        Timings().learn(state.took)
+        await send_board(app, state)
+    else:
+        if state.draft_message_id is not None:
+            state.revisions += 1
+        if not task.quick:                     # a music swap / text fix keeps the caption, also one the owner edited
+            state.caption = result.get("caption", "")
+        state.status, state.cover = DRAFT, None
+        took = tracker.durations()
+        if not task.quick:                     # a music swap / text fix skips the AI plan: not a usual job
+            Timings().learn(took)              # the next progress bar is paced by how long this one took
+        if task.kind == "render":              # "made in" counts the planning before the approval too
+            took = {**state.took, **took}
+            result["made_in"] = clock(sum(took.values()))
+        else:
+            result["made_in"] = clock(time.monotonic() - tracker.started)
+        result["steps"] = steps_line(took)
+        board, state.board_message_id, state.took = state.board_message_id, None, {}
+        state.save(jobs_dir)
+        job.file("plan_prev.json").unlink(missing_ok=True)
+        await remove_buttons(app.bot, state.chat_id, board)
+        await send_draft(app, state, result)
     try:
         await app.bot.delete_message(task.chat_id, task.status_message_id)
     except TelegramError:
         pass
+
+
+async def task_failed(app: Application, task: Task, state: JobState, job: Job, error: str) -> None:
+    jobs_dir = _jobs_dir(app)
+    if task.kind == "new":
+        job.cleanup()
+        await set_status(app.bot, task.chat_id, task.status_message_id, texts.PIPELINE_FAILED.format(error=error))
+    elif task.kind == "render":                    # the plan is still good: back to the storyboard
+        await set_status(app.bot, task.chat_id, task.status_message_id, texts.RENDER_FAILED_BACK.format(error=error))
+        await send_board(app, state)
+    elif job.file("draft.mp4").exists():
+        _restore_plan(job)
+        state.status = DRAFT
+        state.save(jobs_dir)
+        await set_status(app.bot, task.chat_id, task.status_message_id, texts.REVISE_FAILED.format(error=error))
+    else:                                          # a change to a storyboard that has no draft yet
+        await set_status(app.bot, task.chat_id, task.status_message_id, texts.PIPELINE_FAILED.format(error=error))
+        await send_board(app, state)
+
+
+# ------------------------------------------------------------------------------- storyboard
+def board_keyboard(job_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(texts.BTN_BOARD_OK, callback_data=f"sb:{job_id}:ok")],
+        [InlineKeyboardButton(texts.BTN_BOARD_ORDER, callback_data=f"sb:{job_id}:ord"),
+         InlineKeyboardButton(texts.BTN_BOARD_PLAIN, callback_data=f"sb:{job_id}:fx")],
+        [InlineKeyboardButton(texts.BTN_CANCEL_COLLECT, callback_data=f"sb:{job_id}:x")],
+    ])
+
+
+def shot_line(shot: dict) -> str:
+    tags = [texts.SHOT_TAGS[k] for k in ("teaser", "broll", "slow", "freeze", "arrow") if shot.get(k)]
+    if shot.get("badge"):
+        tags.append(texts.SHOT_TAGS[shot["badge"]])
+    if shot.get("card"):
+        tags.append(texts.SHOT_CARD.format(card=shot["card"]))
+    return texts.SHOT.format(
+        n=shot["n"], tags=" · ".join(tags) + " · " if tags else "", seconds=shot["seconds"],
+        clip=texts.SHOT_CLIP.format(n=shot["clip"]) if shot.get("clip") else "",
+        said=f"\"{clip(shot['text'], 90)}\"" if shot.get("text") else texts.SHOT_SILENT)
+
+
+def board_text(plan, shots: list[dict], draft_number: int | None) -> str:
+    rev = f" (לטיוטה {draft_number})" if draft_number else ""
+    count = texts.BOARD_ONE if len(shots) == 1 else texts.BOARD_MANY.format(n=len(shots))
+    lines = [texts.BOARD_HEAD.format(rev=rev, duration=plan.duration, count=count)]
+    if plan.summary:
+        lines.append(clip(plan.summary, 500))
+    if plan.hook:
+        lines.append(texts.BOARD_HOOK.format(hook=plan.hook))
+    lines.append("")
+    lines += [shot_line(shot) for shot in shots]
+    if plan.outro:
+        lines.append(texts.BOARD_OUTRO)
+    return clip("\n".join(lines), 4000 - len(texts.BOARD_FOOT)) + "\n\n" + texts.BOARD_FOOT
+
+
+async def send_board(app: Application, state: JobState, note: str = "") -> None:
+    """Shows the planned shots and waits (status REVIEW) for ✅ or a change."""
+    jobs_dir = _jobs_dir(app)
+    job = Job.open(jobs_dir, state.job_id)
+    ps = _ps(app)
+    state.status = REVIEW
+    state.save(jobs_dir)
+    shots, image = await asyncio.to_thread(pipeline.storyboard, job, ps)
+    plan = pipeline.load_plan(job, ps)
+    if note:
+        await app.bot.send_message(state.chat_id, note)
+    with image.open("rb") as fh:
+        await app.bot.send_photo(state.chat_id, photo=fh, read_timeout=120, write_timeout=300)
+    number = state.revisions + 2 if state.draft_message_id else None
+    msg = await app.bot.send_message(state.chat_id, board_text(plan, shots, number),
+                                     reply_markup=board_keyboard(state.job_id))
+    fresh = JobState.load(jobs_dir, state.job_id)    # a button may have been pressed while we were sending
+    if fresh is None:
+        return
+    old, fresh.board_message_id = fresh.board_message_id, msg.message_id
+    state.board_message_id = msg.message_id
+    fresh.save(jobs_dir)
+    await remove_buttons(app.bot, state.chat_id, old)
+
+
+# ------------------------------------------------------------------------------- choosing the pattern
+def choose_keyboard(state: JobState) -> InlineKeyboardMarkup:
+    def button(name: str) -> InlineKeyboardButton:
+        return InlineKeyboardButton(texts.TEMPLATE_NAMES[name], callback_data=f"tpl:{state.job_id}:{name}")
+
+    names = list(templates.TEMPLATES)
+    rows = [[button(n) for n in names[i:i + 2]] for i in range(0, len(names) - 1, 2)]   # "free" goes last
+    rows.append([button(templates.CUSTOM), button("free")] if prefs.pattern() else [button("free")])
+    if len(state.sources) > 1:
+        rows.append([InlineKeyboardButton(("✓ " if state.order == key else "") + name,
+                                          callback_data=f"ord:{state.job_id}:{key}")
+                     for key, name in texts.ORDER_NAMES.items()])
+    rows.append([InlineKeyboardButton(texts.BTN_CANCEL_COLLECT, callback_data=f"tpl:{state.job_id}:cancel")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def offer(app: Application, job_id: str, sources: list[str], reply_to_msg: Message) -> None:
+    """The footage is here: ask which pattern (and order) before working on it."""
+    jobs_dir = _jobs_dir(app)
+    state = JobState.load(jobs_dir, job_id)
+    if state is None:
+        return
+    state.status, state.sources = CHOOSING, list(sources)
+    state.save(jobs_dir)
+    text = texts.CHOOSE + (texts.CHOOSE_ORDER if len(sources) > 1 else "")
+    await reply_to_msg.reply_text(text, reply_markup=choose_keyboard(state))
+
+
+async def on_plan_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Pattern and order (tpl, ord), the storyboard (sb) and the cover picture (cov, cvs)."""
+    query = update.callback_query
+    action, job_id, choice = ((query.data or "").split(":", 2) + [""])[:3]
+    jobs_dir = _jobs_dir(context)
+    state = JobState.load(jobs_dir, job_id)
+    if state is None:
+        await query.answer(texts.GONE, show_alert=True)
+        await remove_buttons(context.bot, query.message.chat_id, query.message.message_id)
+        return
+    wanted = {"tpl": (CHOOSING,), "ord": (CHOOSING,), "sb": (REVIEW,), "cov": (DRAFT, SCHEDULED),
+              "cvs": (DRAFT, SCHEDULED)}[action]
+    if state.status not in wanted:
+        busy = state.status in (QUEUED, WORKING, PUBLISHING)
+        await query.answer(texts.BUSY if busy else texts.IN_REVIEW if state.status in (CHOOSING, REVIEW) else texts.GONE,
+                           show_alert=True)
+        return
+    # an older storyboard (message ids only grow, so a newer one than the saved id is the one just sent)
+    if action == "sb" and query.message.message_id < (state.board_message_id or 0):
+        await query.answer(texts.BOARD_OLD, show_alert=True)
+        await remove_buttons(context.bot, query.message.chat_id, query.message.message_id)
+        return
+    await query.answer()
+    chat_id, app = query.message.chat_id, context.application
+    awaiting = context.bot_data["awaiting"]
+    job = Job.open(jobs_dir, job_id)
+
+    if action == "ord":
+        if choice in texts.ORDER_NAMES and choice != state.order:
+            state.order = choice
+            state.save(jobs_dir)
+            await query.edit_message_reply_markup(reply_markup=choose_keyboard(state))
+    elif action == "tpl":
+        if choice == "cancel":
+            job.cleanup()
+            await query.edit_message_text(texts.BOARD_CANCELLED)
+            return
+        take_waiting_music(context, job)
+        sources, state.sources = state.sources, []
+        state.template, state.status = choice, QUEUED
+        state.save(jobs_dir)
+        await query.edit_message_text(texts.CHOSEN.format(name=texts.TEMPLATE_NAMES.get(choice, choice)))
+        task = (Task(job_id, chat_id, "new", source=sources[0]) if len(sources) == 1 else
+                Task(job_id, chat_id, "new", sources=sources))
+        await enqueue(app, task, query.message)
+    elif action == "sb":
+        await board_action(context, state, job, choice, query)
+    elif action == "cov":
+        times, image = await asyncio.to_thread(pipeline.cover_choices, job)
+        with image.open("rb") as fh:
+            await context.bot.send_photo(chat_id, photo=fh, read_timeout=120, write_timeout=300)
+        awaiting[chat_id] = ("cover", job_id)
+        await query.message.reply_text(texts.COVER_ASK, reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton(str(n), callback_data=f"cvs:{job_id}:{at}") for n, at in enumerate(times, 1)]]))
+    elif action == "cvs":
+        state.cover = float(choice)
+        state.save(jobs_dir)
+        awaiting.pop(chat_id, None)
+        await query.edit_message_text(texts.COVER_SET.format(at=at_time(state.cover)))
+
+
+async def board_action(context, state: JobState, job: Job, choice: str, query) -> None:
+    jobs_dir, app, chat_id = _jobs_dir(context), context.application, query.message.chat_id
+    awaiting = context.bot_data["awaiting"]
+    if choice == "ok":
+        awaiting.pop(chat_id, None)
+        if take_waiting_music(context, job):
+            use_uploaded_music(job)
+            await query.message.reply_text(texts.MUSIC_INTO_REEL)
+        state.status = QUEUED
+        state.save(jobs_dir)
+        await remove_buttons(context.bot, chat_id, query.message.message_id)
+        await enqueue(app, Task(state.job_id, chat_id, "render"), query.message)
+    elif choice == "ord":
+        count = len(pipeline.load_plan(job, _ps(context)).segments)
+        awaiting[chat_id] = ("order", state.job_id)
+        await query.message.reply_text(texts.ASK_ORDER.format(count=count))
+    elif choice == "fx":
+        try:
+            job.write_json("plan.json", pipeline.without_effects(job, _ps(context)))
+        except ValueError as exc:
+            log.warning("plain plan for %s: %s", state.job_id, exc)
+            await query.message.reply_text(texts.ORDER_TOO_SHORT)
+            return
+        await send_board(app, state)
+    elif choice == "x":
+        awaiting.pop(chat_id, None)
+        await remove_buttons(context.bot, chat_id, query.message.message_id)
+        if job.file("draft.mp4").exists():        # a re-edit: the draft stays as it was
+            _restore_plan(job)
+            state.status, state.board_message_id, state.took = DRAFT, None, {}
+            state.save(jobs_dir)
+            await query.message.reply_text(texts.BOARD_BACK, reply_markup=draft_keyboard(state.job_id))
+        else:
+            job.cleanup()
+            await query.message.reply_text(texts.BOARD_CANCELLED)
 
 
 async def run_style(app: Application, task: Task) -> None:
@@ -449,7 +688,8 @@ async def do_publish(app: Application, job_id: str, *, note: str = "") -> None:
     progress = _progress(app, state.chat_id, status.message_id)
     try:
         cfg = IGConfig.from_env()
-        res = await asyncio.to_thread(publish_reel, cfg, job.file("draft.mp4"), state.caption, progress=progress)
+        res = await asyncio.to_thread(publish_reel, cfg, job.file("draft.mp4"), state.caption, progress=progress,
+                                      cover=state.cover)
     except Exception as exc:
         log.exception("publish failed for %s", job_id)
         state.status = DRAFT
@@ -509,6 +749,40 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await update.effective_message.reply_text(texts.CANCELLED if gone else texts.NOTHING_TO_CANCEL)
 
 
+async def cmd_pattern(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/pattern <text> saves the owner's own reel pattern, /pattern shows it, /pattern מחק removes it."""
+    msg = update.effective_message
+    rest = (msg.text or "").partition(" ")[2].strip()
+    if rest in ("מחק", "delete"):
+        prefs.save(pattern="")
+        await msg.reply_text(texts.PATTERN_DELETED)
+    elif rest:
+        prefs.save(pattern=rest[:1000])
+        await msg.reply_text(texts.PATTERN_SAVED)
+    elif prefs.pattern():
+        await msg.reply_text(texts.PATTERN_SHOW.format(pattern=prefs.pattern()))
+    else:
+        await msg.reply_text(texts.PATTERN_NONE)
+
+
+async def cmd_preview(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    on = not prefs.preview()
+    prefs.save(preview=on)
+    await update.effective_message.reply_text(texts.PREVIEW_ON if on else texts.PREVIEW_OFF)
+
+
+async def cmd_igcheck(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Is the Instagram token still good? Reads the account and the quota, publishes nothing."""
+    msg = update.effective_message
+    try:
+        info = await asyncio.to_thread(lambda: account(IGConfig.from_env()))
+    except Exception as exc:
+        await msg.reply_text(texts.IG_FAILED.format(error=clip(str(exc), 600)))
+        return
+    await msg.reply_text(texts.IG_OK.format(username=info.get("username"), count=info.get("media_count"),
+                                            used=info.get("quota_used"), total=info.get("quota_total")))
+
+
 async def cmd_style(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.effective_message
     link = URL.search(msg.text or "")
@@ -537,6 +811,10 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             lines.append(f"🕒 {st.job_id}: {describe(datetime.fromtimestamp(st.scheduled_at, tz), tz)}")
         elif st.status == DRAFT:
             lines.append(f"🎬 {st.job_id}: טיוטה מחכה לאישור")
+        elif st.status == REVIEW:
+            lines.append(f"📋 {st.job_id}: תכנון שוטים מחכה לאישור")
+        elif st.status == CHOOSING:
+            lines.append(f"❓ {st.job_id}: מחכה לבחירת תבנית")
     await update.effective_message.reply_text("\n".join(lines) or texts.STATUS_EMPTY)
 
 
@@ -584,12 +862,12 @@ async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await enqueue_style(context, msg, str(target), job)
         return
     take_next_music(context, job)
-    await enqueue(context.application, Task(job.id, msg.chat_id, "new", source=str(target)), msg)
+    await offer(context.application, job.id, [str(target)], msg)
 
 
 async def revise_with(context, state: JobState, msg: Message, feedback: str) -> None:
-    """Re-edit a draft with the owner's words (as after 🔁)."""
-    if state.status not in (DRAFT, SCHEDULED):
+    """Re-edit a draft, or re-plan the shots waiting for approval, with the owner's words (as after 🔁)."""
+    if state.status not in (DRAFT, SCHEDULED, REVIEW):
         await msg.reply_text(texts.BUSY)
         return
     jobs_dir = _jobs_dir(context)
@@ -757,9 +1035,7 @@ async def start_clips(app: Application, job_id: str, sources: list[str], reply_t
     jobs_dir = _jobs_dir(app)
     job = Job.open(jobs_dir, job_id)
     take_next_music(app, job)
-    task = (Task(job_id, reply_to.chat_id, "new", source=sources[0]) if len(sources) == 1 else
-            Task(job_id, reply_to.chat_id, "new", sources=list(sources)))
-    await enqueue(app, task, reply_to)
+    await offer(app, job_id, sources, reply_to)
 
 
 async def on_collect_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -822,6 +1098,8 @@ async def handle_text(context: ContextTypes.DEFAULT_TYPE, msg: Message, text: st
     """What the owner wrote (or said, see on_voice)."""
     jobs_dir = _jobs_dir(context)
     pending = context.bot_data["awaiting"].pop(msg.chat_id, None)
+    if pending and pending[0] == "cover" and music_offset(text) is None:
+        pending = None                       # not a time: the owner moved on from the cover question
     if pending:
         kind, job_id = pending
         state = JobState.load(jobs_dir, job_id)
@@ -873,6 +1151,40 @@ async def handle_text(context: ContextTypes.DEFAULT_TYPE, msg: Message, text: st
             state.save(jobs_dir)
             status = await msg.reply_text(texts.MUSIC_PART_CHOSEN.format(part=part_label(start)))
             await enqueue(context.application, Task(job_id, msg.chat_id, "revise", music_start=start), status)
+        elif kind == "order":
+            if state.status != REVIEW:
+                await msg.reply_text(texts.BUSY)
+                return
+            job = Job.open(jobs_dir, job_id)
+            count = len(pipeline.load_plan(job, _ps(context)).segments)
+            numbers = [int(n) for n in re.findall(r"\d+", text)] if not re.search(r"[^\d\s,.\->→]", text) else []
+            if not numbers or len(set(numbers)) != len(numbers) or not all(1 <= n <= count for n in numbers):
+                context.bot_data["awaiting"][msg.chat_id] = pending   # ask again
+                await msg.reply_text(texts.ORDER_BAD.format(count=count))
+                return
+            try:
+                job.write_json("plan.json", pipeline.reordered(job, _ps(context), numbers))
+            except ValueError:
+                context.bot_data["awaiting"][msg.chat_id] = pending
+                await msg.reply_text(texts.ORDER_TOO_SHORT)
+                return
+            await send_board(context.application, state)
+        elif kind == "cover":
+            if state.status not in (DRAFT, SCHEDULED):
+                await msg.reply_text(texts.BUSY)
+                return
+            duration = float(Job.open(jobs_dir, job_id).read_json("draft.json").get("duration") or 0)
+            try:
+                at = float(music_offset(text))
+            except (TypeError, ValueError):
+                at = -1.0
+            if not 0 <= at <= duration:
+                context.bot_data["awaiting"][msg.chat_id] = pending   # ask again
+                await msg.reply_text(texts.COVER_BAD.format(duration=duration))
+                return
+            state.cover = min(at, max(0.0, duration - 0.1))
+            state.save(jobs_dir)
+            await msg.reply_text(texts.COVER_SET.format(at=at_time(state.cover)))
         elif kind == "schedule":
             tz = _bs(context).timezone
             try:
@@ -889,8 +1201,8 @@ async def handle_text(context: ContextTypes.DEFAULT_TYPE, msg: Message, text: st
         return
 
     replied = msg.reply_to_message
-    state = _draft_for(jobs_dir, replied.message_id) if replied and not URL.search(text) else None
-    if state is not None:                                # a reply to a draft: what to change in it
+    state = _draft_for(jobs_dir, replied.message_id, boards=True) if replied and not URL.search(text) else None
+    if state is not None:                                # a reply to a draft or a storyboard: what to change
         await revise_with(context, state, msg, text)
         return
     collecting = _collect(context).get(msg.chat_id)
@@ -923,7 +1235,19 @@ async def handle_text(context: ContextTypes.DEFAULT_TYPE, msg: Message, text: st
             await add_note(context, collecting, msg, text)
         return
     if not link:
+        choosing = _newest(jobs_dir, msg.chat_id, CHOOSING)
+        if choosing is not None:                         # the video is waiting for a pattern: more instruction
+            choosing.instruction = f"{choosing.instruction}\n{text}".strip()
+            choosing.save(jobs_dir)
+            await msg.reply_text(texts.NOTE_ADDED.format(text=clip(choosing.instruction, 500)),
+                                 reply_markup=choose_keyboard(choosing))
+            return
+        board = _newest(jobs_dir, msg.chat_id, REVIEW)
         drafts = open_drafts(jobs_dir)
+        if board is not None and not drafts and len(text) >= 4:    # only one thing it can be about
+            await revise_with(context, board, msg, text)
+            return
+        drafts = ([board] if board else []) + drafts
         if drafts and len(text) >= 4:                    # probably meant for a draft (🔁 not pressed)
             context.bot_data.setdefault("loose", {})[msg.chat_id] = text
             tz = _bs(context).timezone
@@ -936,7 +1260,7 @@ async def handle_text(context: ContextTypes.DEFAULT_TYPE, msg: Message, text: st
     instruction = (text[:link.start()] + text[link.end():]).strip()
     JobState(job.id, msg.chat_id, instruction=instruction).save(jobs_dir)
     take_next_music(context, job)
-    await enqueue(context.application, Task(job.id, msg.chat_id, "new", source=link.group(0)), msg)
+    await offer(context.application, job.id, [link.group(0)], msg)
 
 
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -950,6 +1274,9 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if state.status in (QUEUED, WORKING, PUBLISHING) and action not in ("no",):
         await query.answer(texts.BUSY, show_alert=True)
+        return
+    if state.status in (CHOOSING, REVIEW) and action not in ("no", "del"):    # an old draft's buttons
+        await query.answer(texts.IN_REVIEW, show_alert=True)
         return
     await query.answer()
     chat_id = query.message.chat_id
@@ -997,6 +1324,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         Job.open(jobs_dir, job_id).cleanup()
         await remove_buttons(context.bot, chat_id, query.message.message_id)
         await remove_buttons(context.bot, chat_id, state.draft_message_id)
+        await remove_buttons(context.bot, chat_id, state.board_message_id)
         await query.message.reply_text(texts.DELETED)
 
 
@@ -1061,6 +1389,18 @@ def take_next_music(context, job: Job) -> bool:
     return True
 
 
+def take_waiting_music(context, job: Job) -> bool:
+    """A song sent while the owner was still choosing or checking shots belongs to this reel."""
+    return pipeline.uploaded_music(job) is None and take_next_music(context, job)
+
+
+def use_uploaded_music(job: Job) -> None:
+    """The planned (not yet rendered) reel gets the job's own track."""
+    plan = job.read_json("plan.json")
+    plan["music"], plan["music_start"] = music_lib.UPLOADED, None
+    job.write_json("plan.json", plan)
+
+
 def open_drafts(jobs_dir: Path) -> list[JobState]:
     """Drafts the owner can still change, newest first."""
     states = [st for st in all_states(jobs_dir) if st.status in (DRAFT, SCHEDULED)]
@@ -1070,7 +1410,7 @@ def open_drafts(jobs_dir: Path) -> list[JobState]:
 def draft_label(st: JobState, tz) -> str:
     when = datetime.fromtimestamp(st.created, tz).strftime("%d/%m %H:%M")
     what = clip(st.instruction or st.caption or texts.NO_INSTRUCTION, 28).replace("\n", " ")
-    mark = "🕒 " if st.status == SCHEDULED else "🎬 "
+    mark = "🕒 " if st.status == SCHEDULED else "📋 " if st.status == REVIEW else "🎬 "
     return f"{mark}{when} · {what}"
 
 
@@ -1083,8 +1423,15 @@ def where_keyboard(drafts: list[JobState], tz) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-def _draft_for(jobs_dir: Path, message_id: int) -> JobState | None:
-    return next((st for st in all_states(jobs_dir) if st.draft_message_id == message_id), None)
+def _draft_for(jobs_dir: Path, message_id: int, boards: bool = False) -> JobState | None:
+    """The job whose draft (or, with boards, storyboard) is that message."""
+    return next((st for st in all_states(jobs_dir)
+                 if st.draft_message_id == message_id or (boards and st.board_message_id == message_id)), None)
+
+
+def _newest(jobs_dir: Path, chat_id: int, status: str) -> JobState | None:
+    found = [st for st in all_states(jobs_dir) if st.chat_id == chat_id and st.status == status]
+    return max(found, key=lambda st: st.created, default=None)
 
 
 async def on_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1134,11 +1481,11 @@ async def store_music(context: ContextTypes.DEFAULT_TYPE, msg: Message, caption:
     if start is not None:
         caption = ""
     replied = msg.reply_to_message
-    state = _draft_for(jobs_dir, replied.message_id) if replied and not library else None
+    state = _draft_for(jobs_dir, replied.message_id, boards=True) if replied and not library else None
     if replied and not library and state is None:
         await msg.reply_text(texts.MUSIC_NOT_A_DRAFT)
         return False
-    if state is not None and state.status not in (DRAFT, SCHEDULED):
+    if state is not None and state.status not in (DRAFT, SCHEDULED, REVIEW):
         await msg.reply_text(texts.BUSY)
         return False
 
@@ -1175,6 +1522,11 @@ async def store_music(context: ContextTypes.DEFAULT_TYPE, msg: Message, caption:
 
     if library:
         await msg.reply_text(texts.MUSIC_SAVED_LIBRARY.format(name=name))
+    elif state is not None and state.status == REVIEW and not caption:     # not rendered yet: no work now
+        job = Job.open(jobs_dir, state.job_id)
+        job.write_json(f"{pipeline.UPLOAD_STEM}.json", _track_info(title, start))
+        use_uploaded_music(job)
+        await msg.reply_text(texts.MUSIC_INTO_REEL)
     elif state is not None:
         Job.open(jobs_dir, state.job_id).write_json(f"{pipeline.UPLOAD_STEM}.json", _track_info(title, start))
         cancel_schedule(context.application, state.job_id)
@@ -1539,8 +1891,9 @@ async def sweep(context: ContextTypes.DEFAULT_TYPE) -> None:
         if st is None:
             if now - entry.stat().st_mtime > ttl:
                 Job(entry).cleanup()
-        elif st.status in (DRAFT, FAILED) and now - st.updated > ttl:
+        elif st.status in (DRAFT, FAILED, REVIEW, CHOOSING) and now - st.updated > ttl:
             await remove_buttons(app.bot, st.chat_id, st.draft_message_id)
+            await remove_buttons(app.bot, st.chat_id, st.board_message_id)
             Job(entry).cleanup()
             log.info("swept stale draft %s", st.job_id)
 
@@ -1561,11 +1914,14 @@ async def recover(app: Application) -> None:
                     schedule(app, st.job_id, when)
             elif st.status in (QUEUED, WORKING):
                 if job.file("draft.mp4").exists():   # an interrupted re-edit: the old draft is still good
+                    _restore_plan(job)
                     st.status = DRAFT
                     st.save(jobs_dir)
                     await app.bot.send_message(st.chat_id, texts.RESTARTED_DRAFT,
                                                reply_parameters=reply_to(st.draft_message_id),
                                                reply_markup=draft_keyboard(st.job_id))
+                elif job.file("plan.json").exists() and job.file("meta.json").exists():
+                    await send_board(app, st, note=texts.RESTARTED_BOARD)    # planned, not rendered yet
                 else:
                     job.cleanup()
                     await app.bot.send_message(st.chat_id, texts.RESTARTED_LOST)
@@ -1575,7 +1931,7 @@ async def recover(app: Application) -> None:
                 await app.bot.send_message(st.chat_id, texts.RESTARTED_PUBLISHING,
                                            reply_parameters=reply_to(st.draft_message_id),
                                            reply_markup=draft_keyboard(st.job_id))
-        except TelegramError as exc:
+        except Exception as exc:          # one broken job must not stop the bot from starting
             log.warning("recover %s: %s", st.job_id, exc)
 
 
@@ -1584,6 +1940,9 @@ async def post_init(app: Application) -> None:
     await app.bot.set_my_commands([("help", "איך זה עובד"), ("status", "מה בעבודה ומה מתוזמן"),
                                    ("multi", "ריל אחד מכמה סרטונים"),
                                    ("vocab", "מילים שהתמלול למד"),
+                                   ("pattern", "התבנית שלך לרילס"),
+                                   ("preview", "אישור שוטים לפני רינדור: כן/לא"),
+                                   ("igcheck", "בדיקת החיבור לאינסטגרם"),
                                    ("style", "ניתוח סגנון של ריל לדוגמה"),
                                    ("music", "ספריית המוזיקה"),
                                    ("cancel", "ביטול הפעולה שמחכה לתשובה"),
@@ -1629,6 +1988,10 @@ def build_app(settings: BotSettings, ps: pipeline_config.Settings) -> Applicatio
     app.add_handler(CommandHandler("vocab", cmd_vocab))
     app.add_handler(CallbackQueryHandler(on_collect_button, pattern=r"^(mmgo|mmx):"))
     app.add_handler(CallbackQueryHandler(on_loose_button, pattern=r"^fb:"))
+    app.add_handler(CallbackQueryHandler(on_plan_button, pattern=r"^(tpl|ord|sb|cov|cvs):"))
+    app.add_handler(CommandHandler("pattern", cmd_pattern))
+    app.add_handler(CommandHandler("preview", cmd_preview))
+    app.add_handler(CommandHandler("igcheck", cmd_igcheck))
     app.add_handler(MessageHandler(filters.AUDIO | filters.Document.AUDIO, on_audio))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_handler(MessageHandler(filters.VOICE, on_voice))

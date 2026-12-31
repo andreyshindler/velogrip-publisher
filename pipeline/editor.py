@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 
 from . import plan as plan_mod
-from . import vocab
+from . import templates, vocab
 from .config import Settings
 from .media import MediaInfo, PipelineError, run
 from .plan import EditPlan, PlanError
@@ -32,6 +32,7 @@ SCHEMA_EXAMPLE = {
     "ig_caption": "…",
     "hashtags": ["#mtb", "#אופנייםהרים"],
     "summary": "…",
+    "outro": False,
 }
 
 BRIEF = """You are the video editor for VeloGrip, a mountain-bike riding instruction business in Israel \
@@ -49,7 +50,8 @@ timestamp (H:MM:SS.mmm). Open it with the Read tool before deciding anything.
 
 ## Rules
 - Reel length: at most {max_seconds:.0f}s, at least 5s. If the instruction names a length, aim for it.
-- `segments`: source-time ranges to keep, in chronological order. Keep the riding action (drops, jumps, \
+{order_rule}
+- `segments`: source-time ranges to keep. Keep the riding action (drops, jumps, \
 berms, technical lines, good form) and any useful explanation; cut setup, walking, standing, dead air. \
 Each segment at least 1s. Never cut in the middle of a spoken word.
 - `transition` (per segment, optional; how that shot starts): "cut" (default — most shots), "zoom" (a quick \
@@ -76,9 +78,23 @@ with "ונפגש בשבילים" (whisper wrote "ואני אפגש בשבילי�
 end with a soft call to book a lesson. No phone numbers, links or prices unless the instruction gives them.
 - `hashtags`: 5–10, Hebrew and English mixed.
 - `summary`: one short Hebrew sentence for the owner explaining what you kept and why.
-{revision}
+
+## Effects (optional, per segment unless said otherwise; use few, only what the pattern or the instruction calls for)
+- `teaser`: true on ONE segment, listed first: 1–2.5 s of the most striking riding with no speech (it plays \
+silent). The same moment may appear again later.
+- `picture`: a source time. This segment's voice plays while the picture comes from that time (riding that \
+shows what is being said). Use silent riding; never the moment the coach is talking to camera.
+- `speed`: 0.5 = slow motion. Only on a segment with no speech.
+- `freeze`: 0.5–2 seconds the segment's last frame is held, to point something out.
+- `arrow`: {{"x": 0–1, "y": 0–1}} a point in the picture (fractions of the frame in the contact sheet, without \
+the grey padding) to point an arrow at. Only with `freeze`, and only if you can clearly see the thing.
+- `badge`: "cross" (this shows the mistake) or "check" (this shows the right way).
+- `card`: a short Hebrew takeaway on screen during the segment, at most 6 words.
+- `outro` (top level): true ends the reel with the sign-off card "ונפגש בשבילים" (1.8 s, added for you).
+{template}{revision}
 ## Output
-Reply with ONLY one JSON object (no prose, no code fence), with exactly these keys:
+Reply with ONLY one JSON object (no prose, no code fence), with these keys (add the effect fields from \
+"Effects" to the segments that need them, and "outro"):
 {schema}
 """
 
@@ -120,10 +136,8 @@ them with the Read tool before deciding anything.
 {transcript}
 """
 
-SEGMENTS_CLIPS = """- `segments`: timeline ranges IN THE ORDER THEY PLAY. Edit the clips into one story, like a \
-professional reel editor: open with the most striking 1–3 s of riding (the hook shot), then build \
-(what we are learning → the move → the result or reaction), and end on a strong moment. Use every clip \
-that has something good and skip what adds nothing; never show the same moment twice. Cut on action \
+SEGMENTS_CLIPS = """- `segments`: timeline ranges, listed in the order they play. Use every clip that has something \
+good and skip what adds nothing; never show the same moment twice (the teaser aside). Cut on action \
 (cut while something moves, not after it stopped) and keep action shots short (about 1.5–4 s); a shot \
 may run longer only while someone explains, and never cut inside a sentence you keep. A segment stays \
 inside one clip (it ends at the clip's end at the latest). Each segment at least 1s.
@@ -166,10 +180,23 @@ def music_rule(uploaded: bool, tracks: list[str]) -> str:
     return " ".join(parts) + '"" = no music. Write the name exactly as listed.'
 
 
+ORDER_SENT = """- ORDER: the owner wants the footage in the order it was filmed and sent (clip 1, then clip 2 …). \
+List the segments by rising timeline time. Never move speech or a shot earlier or later: a greeting that \
+was filmed first stays first. The only exception is the optional silent teaser."""
+
+ORDER_EDITOR = """- ORDER: you decide. Edit the footage into one story: open strong, then build (what we are \
+learning → the move → the result or reaction), and end on a strong moment. Never reorder speech so that it \
+stops making sense (a greeting comes before anything that says "again")."""
+
+
 def build_prompt(*, instruction: str, info: MediaInfo, words: list[Word], interval: float,
                  max_seconds: float, previous: EditPlan | None = None, feedback: str = "",
                  uploaded_music: bool = False, tracks: list[str] | None = None,
-                 clips: list[dict] | None = None) -> str:
+                 clips: list[dict] | None = None, order: str = "sent", template: str = "",
+                 pattern: str = "") -> str:
+    order_rule = ORDER_EDITOR if order == "editor" else ORDER_SENT
+    chosen = templates.brief(template, pattern)
+    chosen = f"\n## The pattern the owner chose\n{chosen}\n" if chosen else ""
     revision = ""
     if previous is not None:
         revision = REVISION.format(previous=json.dumps(previous.to_dict(), ensure_ascii=False),
@@ -178,6 +205,7 @@ def build_prompt(*, instruction: str, info: MediaInfo, words: list[Word], interv
         return multi_brief(BRIEF).format(
             instruction=instruction.strip() or "A short, energetic reel of the best riding moments.",
             clips_section=clips_section(clips, words), max_seconds=max_seconds, revision=revision,
+            order_rule=order_rule, template=chosen,
             music_rule=music_rule(uploaded_music, tracks or []),
             schema=json.dumps(SCHEMA_EXAMPLE_CLIPS, ensure_ascii=False, indent=1),
         )
@@ -186,6 +214,7 @@ def build_prompt(*, instruction: str, info: MediaInfo, words: list[Word], interv
         duration=info.duration, width=info.width, height=info.height, orientation=info.orientation,
         audio="yes" if info.has_audio else "no", interval=interval, transcript=as_timed_text(words),
         max_seconds=max_seconds, revision=revision, music_rule=music_rule(uploaded_music, tracks or []),
+        order_rule=order_rule, template=chosen,
         schema=json.dumps(SCHEMA_EXAMPLE, ensure_ascii=False, indent=1),
     )
 
@@ -211,7 +240,12 @@ PLAN_SCHEMA = {
             "type": "object", "required": ["start", "end"],
             "properties": {"start": {"type": "number"}, "end": {"type": "number"},
                            "focus": {"type": "number", "minimum": 0, "maximum": 1},
-                           "transition": {"enum": ["cut", "zoom", "flash", "fade"]}}}},
+                           "transition": {"enum": ["cut", "zoom", "flash", "fade"]},
+                           "teaser": {"type": "boolean"}, "picture": {"type": "number"},
+                           "speed": {"enum": [0.5, 1]}, "freeze": {"type": "number"},
+                           "arrow": {"type": "object", "properties": {"x": {"type": "number"},
+                                                                      "y": {"type": "number"}}},
+                           "badge": {"enum": ["", "cross", "check"]}, "card": {"type": "string"}}}},
         "framing": {"enum": ["crop", "fit"]},
         "crop_focus": {"type": "number", "minimum": 0, "maximum": 1},
         "hook": {"type": "string"},
@@ -227,6 +261,7 @@ PLAN_SCHEMA = {
         "ig_caption": {"type": "string"},
         "hashtags": {"type": "array", "items": {"type": "string"}},
         "summary": {"type": "string"},
+        "outro": {"type": "boolean"},
     },
 }
 
@@ -259,7 +294,9 @@ def ask_claude(prompt: str, job_dir: Path, settings: Settings) -> tuple[dict | s
 def make_plan(*, job_dir: Path, settings: Settings, instruction: str, info: MediaInfo, words: list[Word],
               interval: float, max_seconds: float, previous: EditPlan | None = None,
               feedback: str = "", uploaded_music: bool = False, tracks: list[str] | None = None,
-              clips: list[dict] | None = None) -> EditPlan:
+              clips: list[dict] | None = None, order: str = "sent", template: str = "",
+              pattern: str = "") -> EditPlan:
+    cuts = [c["offset"] for c in clips or []][1:]
     if settings.editor != "claude":
         target = previous.duration if previous else min(max_seconds, 30.0)
         if clips:
@@ -267,12 +304,17 @@ def make_plan(*, job_dir: Path, settings: Settings, instruction: str, info: Medi
             plan = plan_mod.fallback_clips(ranges, words, target)
         else:
             plan = plan_mod.fallback_plan(info.duration, words, target, orientation=info.orientation)
+        if cuts:                       # one shot per clip, so the owner can reorder them
+            plan = plan_mod.from_dict(dict(plan.to_dict(), order=order, cuts=cuts),
+                                      source_duration=info.duration, max_seconds=max_seconds)
+        plan.order = order
         plan.music = "uploaded" if uploaded_music else ""
         return plan
 
     prompt = build_prompt(instruction=instruction, info=info, words=words, interval=interval,
                           max_seconds=max_seconds, previous=previous, feedback=feedback,
-                          uploaded_music=uploaded_music, tracks=tracks, clips=clips)
+                          uploaded_music=uploaded_music, tracks=tracks, clips=clips, order=order,
+                          template=template, pattern=pattern)
     note = vocab.editor_note()
     if note:
         prompt += "\n\n" + note
@@ -288,8 +330,8 @@ def make_plan(*, job_dir: Path, settings: Settings, instruction: str, info: Medi
                                                               encoding="utf-8")
         try:
             data = reply if isinstance(reply, dict) else extract_json(reply)
-            return plan_mod.from_dict(data, source_duration=info.duration, max_seconds=max_seconds,
-                                      keep_order=bool(clips))
+            return plan_mod.from_dict(dict(data, order=order, cuts=cuts), source_duration=info.duration,
+                                      max_seconds=max_seconds)
         except (PlanError, json.JSONDecodeError) as exc:
             last_error = str(exc)
             log.warning("editor reply rejected: %s", exc)

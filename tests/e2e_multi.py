@@ -32,6 +32,18 @@ def scenario(fake: FakeServices, clips: list[Path], jobs_dir: Path) -> None:
     mark = len(fake.calls)
     for i, clip in enumerate(clips):
         fake.send_video(OWNER, clip, caption="ריל מכל הקליפים" if i == 0 else "", album="e2e-album")
+    fake.choose(OWNER, "action", after=mark)
+    _, (_, board, _) = fake.wait_for(lambda m, f, _: m == "sendMessage" and '"sb:' in (f.get("reply_markup") or ""),
+                                     after=mark, timeout=1200)
+    reorder = json.loads(board["reply_markup"])["inline_keyboard"][1][0]["callback_data"]
+    count = sum(1 for line in board["text"].splitlines() if line[:1].isdigit())
+    assert count >= 2, board["text"]
+    fake.press(OWNER, reorder, board["_mid"])                      # the owner turns the order around
+    fake.wait_for(lambda m, f, _: "מספרי השוטים" in (f.get("text") or ""), after=mark)
+    again = len(fake.calls)
+    fake.send_text(OWNER, " ".join(str(n) for n in range(count, 0, -1)))
+    fake.approve(OWNER, after=again)
+    print(f"✓ storyboard: {count} shots, reversed by the owner")
     _, (_, draft1, files) = draft_after(mark)
     assert files.get("video", 0) > 10_000, files
     assert any(f"קיבלתי {len(clips)} סרטונים" in t for t in fake.bot_texts(mark)), fake.bot_texts(mark)
@@ -49,6 +61,7 @@ def scenario(fake: FakeServices, clips: list[Path], jobs_dir: Path) -> None:
     fake.press(OWNER, buttons(draft1)["re"], draft1["_mid"])
     fake.wait_for(lambda m, f, _: "מה לשנות" in (f.get("text") or ""), after=mark)
     fake.send_text(OWNER, "קצר יותר")
+    fake.approve(OWNER, after=mark)
     _, (_, draft2, _) = draft_after(mark)
     assert "טיוטה 2" in draft2["caption"], draft2["caption"]
     print("✓ re-edit of the several-clip draft")
@@ -60,6 +73,8 @@ def scenario(fake: FakeServices, clips: list[Path], jobs_dir: Path) -> None:
         fake.send_video(OWNER, clip)
     fake.wait_for(lambda m, f, _: "📥 2 סרטונים" in (f.get("text") or ""), after=mark)
     fake.send_text(OWNER, "סיימתי")
+    fake.choose(OWNER, "free", after=mark)
+    fake.approve(OWNER, after=mark)
     _, (_, draft3, _) = draft_after(mark)
     job3 = jobs_dir / buttons(draft3)["pub"].split(":")[1]
     assert len(json.loads((job3 / "meta.json").read_text())["clips"]) == 2

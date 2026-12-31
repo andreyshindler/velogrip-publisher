@@ -93,16 +93,18 @@ def account(cfg: IGConfig, session: requests.Session | None = None) -> dict:
 
 def publish_reel(cfg: IGConfig, video: Path, caption: str, *, progress: Callable[[str], None] | None = None,
                  poll_every: float = 10.0, max_wait: float = 15 * 60,
-                 session: requests.Session | None = None) -> dict:
-    """Publish and return {"media_id", "permalink"}. Raises PublishError with a readable message."""
+                 session: requests.Session | None = None, cover: float | None = None) -> dict:
+    """Publish (cover: the second of the video to use as its picture) and return {"media_id", "permalink"}. Raises PublishError with a readable message."""
     step = progress or (lambda _stage: None)
     s = session or requests.Session()
     size = video.stat().st_size
 
     step("container")
-    container = _api(s, "POST", f"{cfg.graph}/{cfg.user_id}/media", cfg, data={
-        "media_type": "REELS", "upload_type": "resumable",
-        "caption": clean_caption(caption), "share_to_feed": "true"})
+    data = {"media_type": "REELS", "upload_type": "resumable",
+            "caption": clean_caption(caption), "share_to_feed": "true"}
+    if cover is not None:
+        data["thumb_offset"] = str(int(cover * 1000))       # milliseconds
+    container = _api(s, "POST", f"{cfg.graph}/{cfg.user_id}/media", cfg, data=data)
     cid = container["id"]
 
     step("upload")

@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 QUEUED, WORKING, DRAFT, SCHEDULED, PUBLISHING, FAILED = "queued", "working", "draft", "scheduled", "publishing", "failed"
+CHOOSING, REVIEW = "choosing", "review"   # waiting for the pattern choice / for the shots to be approved
 
 
 @dataclass
@@ -22,6 +23,12 @@ class JobState:
     revisions: int = 0
     created: float = field(default_factory=time.time)
     updated: float = field(default_factory=time.time)
+    sources: list[str] = field(default_factory=list)   # the footage, while the pattern is being chosen
+    template: str = ""                 # pipeline/templates.py
+    order: str = "auto"                # auto | sent | editor: may the editor move shots around?
+    board_message_id: int | None = None                # the storyboard waiting for approval
+    cover: float | None = None         # second of the draft used as the reel's cover picture
+    took: dict[str, float] = field(default_factory=dict)   # planning steps' seconds, for "made in"
 
     def save(self, jobs_dir: Path) -> None:
         self.updated = time.time()

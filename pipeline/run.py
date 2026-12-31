@@ -17,7 +17,7 @@ import logging
 import shutil
 import sys
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
@@ -176,8 +176,10 @@ def with_caption_rows(job: Job, settings: config.Settings, rows: list[str]) -> d
 
 def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedback: str = "",
           music: Path | None = None, max_seconds: float | None = None, plan_override: dict | None = None,
+          order: str = "auto", template: str = "", pattern: str = "", plan_only: bool = False,
           progress: Progress = _noop) -> dict:
-    """Plan (or re-plan) the edit and render draft.mp4. Returns a summary for the bot / CLI."""
+    """Plan (or re-plan) the edit and render draft.mp4. Returns a summary for the bot / CLI.
+    plan_only: stop once plan.json is written (the owner approves the shots before the render)."""
     t0 = time.monotonic()
     meta = job.read_json("meta.json")
     info = _info(meta)
@@ -199,7 +201,9 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
         plan = editor.make_plan(job_dir=job.path, settings=settings, instruction=instruction, info=info,
                                 words=words, interval=meta["contact_interval"], max_seconds=max_seconds,
                                 previous=previous if feedback else None, feedback=feedback,
-                                uploaded_music=uploaded is not None, tracks=tracks, clips=clips)
+                                uploaded_music=uploaded is not None, tracks=tracks, clips=clips,
+                                order=resolve_order(order, meta, words), template=template, pattern=pattern)
+    quiet_effects(plan, words)
     if plan_override is None and previous is not None and plan.music == previous.music and plan.music_start is None:
         plan.music_start = previous.music_start          # a re-edit keeps the chosen part of the same track
     track, track_name = pick_music(plan, uploaded, settings, upload_name(job))
@@ -207,10 +211,15 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
         plan.music, plan.music_start = "", None
     job.write_json("plan.json", plan.to_dict())
     t_plan = time.monotonic()
+    if plan_only:
+        return {"job": job.id, "plan_only": True, "duration": round(plan.duration, 1), "summary": plan.summary,
+                "music": track_name, "segments": [asdict(s) for s in plan.segments]}
 
     progress("cut")
     inputs, pieces = cut_list(job, meta, plan)
     duration = media.cut_pieces(inputs, job.file("edit.mp4"), pieces, progress=_within(progress, "cut"))
+    if settings.voice_clean and info.has_audio and plan.original_volume > 0.01:
+        media.clean_voice(job.file("edit.mp4"), speech=any(plan.map_span(w.start, w.end) for w in words))
     bed = None
     music_from = 0.0
     if track:
@@ -227,7 +236,7 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
     overlay = settings.render_mode != "full"
     compose.write_project(project, plan=plan, words=words, edit_mp4=job.file("edit.mp4"), duration=duration,
                           vendor_dir=settings.vendor_dir, assets_dir=settings.assets_dir, brand=settings.brand,
-                          music=bed, overlay=overlay)
+                          music=bed, overlay=overlay, arrows=arrow_points(meta, plan))
     errors = render.lint(project, settings)
     if errors:
         log.warning("lint reported %d error(s); rendering anyway", len(errors))
@@ -267,33 +276,170 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
     return summary
 
 
-def cut_list(job: Job, meta: dict, plan: EditPlan) -> tuple[list, list[media.Piece]]:
-    """The plan's segments → input files + pieces to cut. With several clips a segment is timeline time:
-    it is taken from the clip it falls in (split where it crosses into the next clip), and a vertical
-    clip always fills the frame while a horizontal one follows the plan's framing and focus."""
-    if not meta.get("clips"):
-        info = _info(meta)
-        inputs = [(job.file(meta["source"]), info.has_audio, (info.width, info.height))]
-        return inputs, [media.Piece(0, s.start, s.end, plan.framing,
-                                    plan.crop_focus if s.focus is None else s.focus, s.transition)
-                        for s in plan.segments]
-    clips = meta["clips"]
-    infos = [_info(c) for c in clips]
-    inputs = [(job.file(c["file"]), i.has_audio, (i.width, i.height)) for c, i in zip(clips, infos)]
-    pieces = []
+def resolve_order(order: str, meta: dict, words: list) -> str:
+    """"auto": the footage order is kept when someone speaks; several silent clips are the editor's to arrange."""
+    if order in ("sent", "editor"):
+        return order
+    return "editor" if meta.get("clips") and not words else "sent"
+
+
+def quiet_effects(plan: EditPlan, words: list) -> None:
+    """Slow motion is silent: a shot with speech in it keeps its normal speed."""
     for s in plan.segments:
-        for k, (c, i) in enumerate(zip(clips, infos)):
-            lo = c["offset"]
-            a, b = max(s.start, lo), min(s.end, lo + i.duration)
-            if b - a < 0.04:
-                continue
-            framing = plan.framing if i.orientation == "landscape" else "crop"
-            focus = plan.crop_focus if s.focus is None else s.focus
-            first = a <= s.start + 0.04                  # the transition belongs to the start of the shot
-            pieces.append(media.Piece(k, round(a - lo, 3), round(b - lo, 3), framing,
-                                      focus if i.orientation == "landscape" else 0.5,
-                                      s.transition if first else "cut"))
+        if s.speed != 1.0 and not s.teaser and any(s.start < (w.start + w.end) / 2 < s.end for w in words):
+            s.speed = 1.0
+
+
+def _sources(meta: dict) -> list[tuple[float, MediaInfo, str]]:
+    """(timeline offset, info, file name) of the footage: one clip or several."""
+    if meta.get("clips"):
+        return [(c["offset"], _info(c), c["file"]) for c in meta["clips"]]
+    return [(0.0, _info(meta), meta["source"])]
+
+
+def segment_pieces(meta: dict, plan: EditPlan, s: plan_mod.Segment) -> list[media.Piece]:
+    """One segment → the piece(s) to cut. With several clips a segment is timeline time: it is taken from
+    the clip it falls in (split where it crosses into the next one), and a vertical clip always fills the
+    frame while a horizontal one follows the plan's framing and focus."""
+    sources, several = _sources(meta), bool(meta.get("clips"))
+
+    def look(k: int) -> tuple[str, float]:
+        focus = plan.crop_focus if s.focus is None else s.focus
+        if several and sources[k][1].orientation != "landscape":
+            return "crop", 0.5
+        return plan.framing, focus
+
+    parts = []
+    for k, (lo, i, _) in enumerate(sources):
+        a, b = (max(s.start, lo), min(s.end, lo + i.duration)) if several else (s.start, s.end)
+        if b - a >= 0.04:
+            parts.append((k, lo, a, b))
+    pieces = []
+    for n, (k, lo, a, b) in enumerate(parts):
+        picture = None
+        if s.picture is not None:                        # B-roll: the picture from elsewhere, this sound
+            at = s.picture + (a - s.start)
+            found = next(((j, o, i) for j, (o, i, _) in enumerate(sources) if o <= at < o + i.duration), None)
+            if found:
+                j, o, i = found
+                start = min(at - o, i.duration - (b - a))
+                if start >= 0:
+                    picture = (j, round(start, 3), *look(j))
+        framing, focus = look(k)
+        pieces.append(media.Piece(k, round(a - lo, 3), round(b - lo, 3), framing, focus,
+                                  s.transition if n == 0 else "cut",           # it starts the shot
+                                  s.speed, s.freeze if n == len(parts) - 1 else 0.0, s.mute, picture))
+    return pieces
+
+
+def cut_list(job: Job, meta: dict, plan: EditPlan) -> tuple[list, list[media.Piece]]:
+    """The plan's segments → input files + pieces to cut."""
+    inputs = [(job.file(name), i.has_audio, (i.width, i.height)) for _, i, name in _sources(meta)]
+    pieces = [piece for s in plan.segments for piece in segment_pieces(meta, plan, s)]
+    if plan.outro and pieces:                            # the sign-off card sits on the held last frame
+        pieces[-1] = replace(pieces[-1], freeze=pieces[-1].freeze + plan_mod.OUTRO_SECONDS)
     return inputs, pieces
+
+
+def _arrow_point(meta: dict, plan: EditPlan, s: plan_mod.Segment) -> tuple[float, float] | None:
+    pieces = segment_pieces(meta, plan, s)
+    if not s.arrow or not pieces:
+        return None
+    piece, sources = pieces[-1], _sources(meta)
+    index, framing, focus = piece.input, piece.framing, piece.focus
+    if piece.picture:
+        index, _, framing, focus = piece.picture
+    info = sources[index][1]
+    return media.reel_point(s.arrow[0], s.arrow[1], framing, focus, (info.width, info.height))
+
+
+def arrow_points(meta: dict, plan: EditPlan) -> dict[int, tuple[float, float]]:
+    """segment number → where its arrow points in the reel."""
+    points = {i: _arrow_point(meta, plan, s) for i, s in enumerate(plan.segments) if s.arrow}
+    return {i: point for i, point in points.items() if point}
+
+
+def load_plan(job: Job, settings: config.Settings) -> EditPlan:
+    meta = job.read_json("meta.json")
+    return plan_mod.from_dict(job.read_json("plan.json"), source_duration=_info(meta).duration,
+                              max_seconds=settings.max_seconds, keep_order=bool(meta.get("clips")))
+
+
+def storyboard(job: Job, settings: config.Settings) -> tuple[list[dict], Path]:
+    """The planned shots for the owner to check before the render: what each one is, and one picture of
+    them all (numbered, framed as in the reel)."""
+    meta = job.read_json("meta.json")
+    plan = load_plan(job, settings)
+    words = transcribe.load(job.file("transcript.json"))
+    sources = _sources(meta)
+    folder = job.file("storyboard")
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir()
+    shots, frames = [], []
+    for n, s in enumerate(plan.segments, 1):
+        pieces = segment_pieces(meta, plan, s)
+        if not pieces:
+            continue
+        piece = pieces[-1] if s.freeze else pieces[0]
+        index, framing, focus = piece.input, piece.framing, piece.focus
+        at = piece.end - 0.05 if s.freeze else (piece.start + piece.end) / 2
+        if piece.picture:
+            index, start, framing, focus = piece.picture
+            at = start + (piece.end - piece.start) / 2
+        info = sources[index][1]
+        out = folder / f"shot{n:02d}.jpg"
+        media.frame(job.file(sources[index][2]), out, at, framing=framing, focus=focus,
+                    source=(info.width, info.height), label=str(n), arrow=_arrow_point(meta, plan, s))
+        frames.append(out)
+        said = "" if s.mute else " ".join(w.text for w in words if s.start <= (w.start + w.end) / 2 < s.end)
+        shots.append({"n": n, "seconds": round(s.reel_length, 1), "clip": index + 1 if meta.get("clips") else None,
+                      "text": said, "teaser": s.teaser, "slow": s.speed != 1.0, "freeze": bool(s.freeze),
+                      "arrow": bool(s.arrow), "badge": s.badge, "card": s.card, "broll": s.picture is not None})
+    image = job.file("storyboard.jpg")
+    media.grid(frames, image)
+    shutil.rmtree(folder, ignore_errors=True)
+    return shots, image
+
+
+def reordered(job: Job, settings: config.Settings, numbers: list[int]) -> dict:
+    """The saved plan with its shots in the owner's order; a number left out removes that shot."""
+    plan = load_plan(job, settings)
+    count = len(plan.segments)
+    if not numbers or len(set(numbers)) != len(numbers) or not all(1 <= n <= count for n in numbers):
+        raise ValueError(f"numbers from 1 to {count}, each once")
+    data = plan.to_dict()
+    data["segments"] = [data["segments"][n - 1] for n in numbers]
+    data["order"] = "manual"
+    plan_mod.from_dict(data, source_duration=_info(job.read_json("meta.json")).duration,
+                       max_seconds=settings.max_seconds)          # still a usable reel?
+    return data
+
+
+def without_effects(job: Job, settings: config.Settings) -> dict:
+    """The saved plan as plain cuts: no teaser, B-roll, slow motion, holds, arrows, marks, cards or outro."""
+    data = load_plan(job, settings).to_dict()
+    plain = {"transition": "cut", "speed": 1.0, "freeze": 0.0, "picture": None, "badge": "", "card": "",
+             "arrow": None}
+    data["segments"] = [dict(s, **plain) for s in data["segments"] if not s["teaser"]]
+    data["outro"] = False
+    plan_mod.from_dict(data, source_duration=_info(job.read_json("meta.json")).duration,
+                       max_seconds=settings.max_seconds)
+    return data
+
+
+def cover_choices(job: Job) -> tuple[list[float], Path]:
+    """Four moments of the finished draft to pick the cover picture from."""
+    duration = float(job.read_json("draft.json").get("duration") or 10)
+    times = [round(min(t, max(0.0, duration - 0.1)), 1) for t in (1.0, duration * 0.3, duration * 0.55, duration * 0.8)]
+    frames = []
+    for n, at in enumerate(times, 1):
+        frames.append(job.file(f"cover{n}.jpg"))
+        media.frame(job.file("draft.mp4"), frames[-1], at, label=str(n))
+    image = job.file("covers.jpg")
+    media.grid(frames, image)
+    for f in frames:
+        f.unlink(missing_ok=True)
+    return times, image
 
 
 UPLOAD_STEM = "music_upload"        # the owner's track for this job: jobs/<id>/music_upload.<ext>
@@ -355,6 +501,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--language", help="speech language for whisper (default he; 'auto' to detect)")
     ap.add_argument("--max-seconds", type=float, help="upper limit for the reel length")
     ap.add_argument("--editor", choices=["claude", "auto"], help="claude = AI edit (default), auto = no AI")
+    ap.add_argument("--order", choices=["auto", "sent", "editor"], default="auto",
+                    help="keep the footage order, or let the editor decide (auto: keep it when someone speaks)")
+    ap.add_argument("--template", default="", help="lesson, mistake, action, tip or free")
     ap.add_argument("--plan", type=Path, help="use this plan.json instead of asking the editor")
     ap.add_argument("--transcript", type=Path, help="reuse a transcript.json instead of running whisper")
     ap.add_argument("--keep", action="store_true", help="keep the job folder (for debugging)")
@@ -381,7 +530,8 @@ def main(argv: list[str] | None = None) -> int:
                 job.write_json(f"{UPLOAD_STEM}.json", {"name": args.music.stem, "start": start})
             override = json.loads(args.plan.read_text(encoding="utf-8")) if args.plan else None
             result = draft(job, settings, instruction=args.prompt, music=args.music,
-                           max_seconds=args.max_seconds, plan_override=override)
+                           max_seconds=args.max_seconds, plan_override=override, order=args.order,
+                           template=args.template)
             out = args.out or settings.jobs_dir / "out" / f"{job.id}.mp4"
             out.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(job.file("draft.mp4"), out)

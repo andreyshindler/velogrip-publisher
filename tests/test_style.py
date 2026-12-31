@@ -150,6 +150,7 @@ class StyleBot(unittest.IsolatedAsyncioTestCase):
             await reply_to.reply_text("queued")
         with mock.patch.object(self.bot_app, "enqueue", fake_enqueue):
             self.fake.send_text(OWNER, "ריל קצר https://youtu.be/xyz")
+            await asyncio.to_thread(self.fake.choose, OWNER)
             await self.said("queued")
         self.assertEqual(started[0].kind, "new")
         self.assertEqual(self.sources, [])
