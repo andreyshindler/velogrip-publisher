@@ -1390,8 +1390,24 @@ def take_next_music(context, job: Job) -> bool:
 
 
 def take_waiting_music(context, job: Job) -> bool:
-    """A song sent while the owner was still choosing or checking shots belongs to this reel."""
-    return pipeline.uploaded_music(job) is None and take_next_music(context, job)
+    """A song sent while this reel was being prepared belongs to it, unless the owner said ⏭️ next reel."""
+    track, _ = _next_track(context)
+    if track is None or _next_info(track.parent).get("later"):
+        return False
+    return take_next_music(context, job)
+
+
+def reel_in_the_making(jobs_dir: Path, chat_id: int) -> JobState | None:
+    """The newest reel that will still take a song: waiting for the pattern or for ✅ on its shots, or
+    being planned towards them."""
+    def takes(st: JobState) -> bool:
+        if st.status in (CHOOSING, REVIEW):
+            return True
+        return (prefs.preview() and st.status in (QUEUED, WORKING)
+                and st.draft_message_id is None and st.board_message_id is None)
+
+    found = [st for st in all_states(jobs_dir) if st.chat_id == chat_id and takes(st)]
+    return max(found, key=lambda st: st.created, default=None)
 
 
 def use_uploaded_music(job: Job) -> None:
@@ -1539,8 +1555,16 @@ async def store_music(context: ContextTypes.DEFAULT_TYPE, msg: Message, caption:
         (folder / "next.json").write_text(json.dumps(_track_info(title, start), ensure_ascii=False), encoding="utf-8")
         drafts = open_drafts(jobs_dir)
         part = f" ({part_label(start)})" if start is not None else ""
-        await msg.reply_text((texts.MUSIC_WHERE if drafts else texts.MUSIC_SAVED_NEXT).format(name=title, part=part),
-                             reply_markup=where_keyboard(drafts, _bs(context).timezone))
+        making = reel_in_the_making(jobs_dir, msg.chat_id)
+        if making is not None:
+            text = texts.MUSIC_FOR_REEL.format(name=title, part=part)
+            if making.status == REVIEW:
+                text += texts.MUSIC_FOR_REEL_OK
+            if drafts:
+                text += texts.MUSIC_OR_DRAFT
+        else:
+            text = (texts.MUSIC_WHERE if drafts else texts.MUSIC_SAVED_NEXT).format(name=title, part=part)
+        await msg.reply_text(text, reply_markup=where_keyboard(drafts, _bs(context).timezone))
     return True
 
 
@@ -1721,7 +1745,9 @@ async def on_music_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if track is None:
             await query.edit_message_text(texts.MUSIC_NOTHING_WAITING)
             return
-        if action == "mk":
+        if action == "mk":                       # not the reel being prepared now: the one after it
+            info = {**_next_info(track.parent), "name": name, "later": True}
+            (track.parent / "next.json").write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
             await query.edit_message_text(texts.MUSIC_KEPT_NEXT.format(name=name))
         elif action == "mc":
             _clear(track.parent, "next")

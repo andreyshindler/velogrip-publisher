@@ -271,12 +271,35 @@ class Storyboard(unittest.IsolatedAsyncioTestCase):
         song.write_bytes(b"ID3 song")
         mark = len(self.fake.calls)
         self.fake.send_audio(OWNER, song)
-        await self.said("תיכנס לריל הבא", mark)
+        said = await self.said("ייכנס לריל שבהכנה", mark)
+        self.assertIn("✅ לרנדר", said["text"])
         self.press(board, "sb:", ":ok")
         await self.said("השיר נכנס לריל הזה", mark)
         await self.video(mark)
         self.assertEqual(self.drafts[-1]["plan_override"]["music"], "uploaded")
         self.assertTrue((self.state()[0] / "music_upload.mp3").exists())
+
+    async def test_a_song_kept_for_the_next_reel_stays_out_of_this_one(self):
+        board = await self.new_board()
+        song = self.clip.with_name("song.mp3")
+        song.write_bytes(b"ID3 song")
+        mark = len(self.fake.calls)
+        self.fake.send_audio(OWNER, song)
+        asked = await self.said("ייכנס לריל שבהכנה", mark)
+        self.press(asked, "mk")
+        await self.said("לריל הבא שתשלח", mark)
+        self.press(board, "sb:", ":ok")
+        await self.video(mark)
+        self.assertNotIn("music", self.drafts[-1]["plan_override"])
+        job = self.state()[0]
+        self.assertFalse((job / "music_upload.mp3").exists())
+
+        mark = len(self.fake.calls)                       # … and the next video gets it
+        self.fake.send_video(OWNER, self.clip)
+        await asyncio.to_thread(self.fake.choose, OWNER, "free", mark)
+        await self.board(mark)
+        newest = max((p for p in self.jobs.iterdir() if p.is_dir()), key=lambda p: (p / "music_upload.mp3").exists())
+        self.assertTrue((newest / "music_upload.mp3").exists())
 
     async def test_igcheck(self):
         self.fake.send_text(OWNER, "/igcheck")
