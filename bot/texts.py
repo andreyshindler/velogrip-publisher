@@ -35,6 +35,7 @@ HELP = """🚵 שלום! אני הבוט של VeloGrip לרילס.
 /pattern התבנית שלך (/pattern + תיאור הסדר שאתה אוהב)
 /preview הפעלה/ביטול של אישור השוטים לפני רינדור
 /igcheck בדיקת החיבור לאינסטגרם
+/reminder נועץ שוב את התזכורת: איך לשלוח סרטון כקובץ
 /music   ספריית המוזיקה
 /multi   ריל אחד מכמה סרטונים
 /vocab   מילים שהתמלול למד מהתיקונים שלך
@@ -289,3 +290,7 @@ PREVIEW_ON = "📋 לפני כל רינדור אראה לך את השוטים ל
 PREVIEW_OFF = "⏩ מרנדר ישר, בלי אישור שוטים. (/preview להחזרה)"
 IG_OK = "✅ החיבור לאינסטגרם תקין: @{username}\nפוסטים בחשבון: {count} · פורסמו ב-24 שעות דרך ה-API: {used}/{total}"
 IG_FAILED = "❌ החיבור לאינסטגרם לא עובד:\n{error}"
+
+# pinned at the top of the chat. One line, so the pin bar shows all of it; the marks keep the arrow pointing
+# the right way between the two English words.
+UPLOAD_REMINDER = "📎 להעלאה: File\u200f ← \u200fSelect from Gallery"

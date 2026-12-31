@@ -301,6 +301,19 @@ class Storyboard(unittest.IsolatedAsyncioTestCase):
         newest = max((p for p in self.jobs.iterdir() if p.is_dir()), key=lambda p: (p / "music_upload.mp3").exists())
         self.assertTrue((newest / "music_upload.mp3").exists())
 
+    async def test_upload_reminder_is_pinned_once(self):
+        def pins():
+            return [f for m, f, _ in self.fake.calls if m == "pinChatMessage"]
+
+        def reminders():
+            return [f for f in self.fake.calls if "Select from Gallery" in (f[1].get("text") or "")]
+
+        self.assertEqual((len(pins()), len(reminders())), (1, 1))       # at the first start
+        await self.bot_app.first_reminder(self.app)                     # the next start
+        self.assertEqual(len(pins()), 1)
+        self.fake.send_text(OWNER, "/reminder")
+        await self.wait(lambda m, f, _: m == "pinChatMessage" and len(pins()) == 2)
+
     async def test_igcheck(self):
         self.fake.send_text(OWNER, "/igcheck")
         await self.said("@velogripmtb")

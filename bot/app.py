@@ -1961,6 +1961,33 @@ async def recover(app: Application) -> None:
             log.warning("recover %s: %s", st.job_id, exc)
 
 
+async def pin_reminder(app: Application, chat_id: int) -> bool:
+    """Telegram does not tell a bot that its chat was opened: a pinned line is what the owner sees each time."""
+    try:
+        msg = await app.bot.send_message(chat_id, texts.UPLOAD_REMINDER)
+        await app.bot.pin_chat_message(chat_id, msg.message_id, disable_notification=True)
+    except TelegramError as exc:
+        log.warning("reminder not pinned: %s", exc)
+        return False
+    return True
+
+
+async def first_reminder(app: Application) -> None:
+    """Pinned once; after that only /reminder, so an owner who unpins it is left in peace."""
+    if prefs.load().get("reminder_pinned"):
+        return
+    for chat_id in _bs(app).allowed_users:
+        if await pin_reminder(app, chat_id):
+            try:
+                prefs.save(reminder_pinned=True)
+            except OSError as exc:
+                log.warning("reminder state not saved: %s", exc)
+
+
+async def cmd_reminder(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await pin_reminder(context.application, update.effective_chat.id)
+
+
 async def post_init(app: Application) -> None:
     app.bot_data.update(queue=asyncio.Queue(), busy=None, awaiting={})
     await app.bot.set_my_commands([("help", "איך זה עובד"), ("status", "מה בעבודה ומה מתוזמן"),
@@ -1969,11 +1996,13 @@ async def post_init(app: Application) -> None:
                                    ("pattern", "התבנית שלך לרילס"),
                                    ("preview", "אישור שוטים לפני רינדור: כן/לא"),
                                    ("igcheck", "בדיקת החיבור לאינסטגרם"),
+                                   ("reminder", "תזכורת: לשלוח כקובץ"),
                                    ("style", "ניתוח סגנון של ריל לדוגמה"),
                                    ("music", "ספריית המוזיקה"),
                                    ("cancel", "ביטול הפעולה שמחכה לתשובה"),
                                    ("deploy", "עדכון הבוט לגרסה האחרונה"), ("version", "הגרסה שרצה")])
     await recover(app)
+    await first_reminder(app)
     # a plain asyncio task: Application.stop() would wait forever for an app.create_task() loop
     app.bot_data["worker"] = asyncio.get_running_loop().create_task(worker(app))
     app.job_queue.run_repeating(sweep, interval=3600, first=60, name="sweep")
@@ -2018,6 +2047,7 @@ def build_app(settings: BotSettings, ps: pipeline_config.Settings) -> Applicatio
     app.add_handler(CommandHandler("pattern", cmd_pattern))
     app.add_handler(CommandHandler("preview", cmd_preview))
     app.add_handler(CommandHandler("igcheck", cmd_igcheck))
+    app.add_handler(CommandHandler("reminder", cmd_reminder))
     app.add_handler(MessageHandler(filters.AUDIO | filters.Document.AUDIO, on_audio))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_handler(MessageHandler(filters.VOICE, on_voice))
