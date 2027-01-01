@@ -458,15 +458,19 @@ def speech_note(job: Job, main: str) -> str:
     if not job.file("meta.json").exists():
         return ""
     meta = job.read_json("meta.json")
-    spoken = pipeline.languages(meta)
+    spoken, also = pipeline.languages(meta), pipeline.also_spoken(meta)
     rows = []
-    for code in sorted({c for c in spoken if c and c != main}):
+    for code in sorted({c for c in spoken if c} | {c for more in also for c in more}):
+        if code == main:
+            continue
         name = texts.SPEECH_NAMES.get(code, code)
-        if meta.get("clips"):
-            numbers = ", ".join(str(n) for n, c in enumerate(spoken, 1) if c == code)
-            rows.append(texts.SPEECH_CLIPS.format(language=name, clips=numbers))
-        else:
-            rows.append(texts.SPEECH.format(language=name))
+        whole = [n for n, c in enumerate(spoken, 1) if c == code]            # clips mostly in it
+        some = [n for n, more in enumerate(also, 1) if code in more]         # clips with sentences in it
+        for numbers, every, one in ((whole, texts.SPEECH_CLIPS, texts.SPEECH),
+                                    (some, texts.SPEECH_SOME_CLIPS, texts.SPEECH_SOME)):
+            if numbers:
+                rows.append(every.format(language=name, clips=", ".join(map(str, numbers))) if meta.get("clips")
+                            else one.format(language=name))
     return "\n".join(rows)
 
 

@@ -52,66 +52,170 @@ def dtw_preset(model: str) -> str | None:
 # whisper sometimes hears Russian as one of its neighbours
 LANGUAGE_FAMILY = {"ru": {"ru", "uk", "be"}}
 MIN_LANGUAGE_P = 0.5
-_DETECT_FILE = re.compile(r"main: processing '(.+?)' \(")
+_FILE = re.compile(r"main: processing '(.+?)' \(")
 _DETECTED = re.compile(r"auto-detected language: (\w+) \(p = ([\d.]+)\)")
-SPLIT_GAP = 1.0          # seconds of silence between clips transcribed together
+_SEGMENT = re.compile(r"VAD segment \d+: start = ([\d.]+), end = ([\d.]+)")
+SENTENCE_PAUSE_MS = 300   # a pause this long ends a sentence
+MAX_SENTENCE = 8          # seconds; longer stretches of speech are split at their quietest point
+SHORT = 0.6               # too short to tell the language: it takes its neighbour's
+NEIGHBOUR = 1.5           # … when that one is at most this far away
+PAD = 0.15
+SPLIT_GAP = 1.0           # seconds of silence between pieces transcribed together
+
+Span = tuple[float, float, str]          # start, end, language
 
 
-def detect_languages(wavs: list[Path], settings: Settings,
-                     progress: Callable[[float], None] | None = None) -> list[tuple[str, float] | None]:
-    """whisper's guess (language, probability) for each recording, listening to its speech only (VAD), so
-    it goes by what is mostly said and not by wind or by the first words. None = no speech found.
-    One run for all the files: the model is loaded once."""
-    lines: list[str] = []
+def _detect(wavs: list[Path], settings: Settings, extra: list, on_file: Callable[[int], None] | None = None
+            ) -> tuple[list[list[tuple[float, float]]], list[tuple[str, float] | None]]:
+    """One whisper run over all the recordings (the model is loaded once), stopping at language detection.
+    Returns per recording the speech segments (with --vad) and (language, probability)."""
+    names = [str(w) for w in wavs]
+    segments: list[list[tuple[float, float]]] = [[] for _ in wavs]
+    guesses: list[tuple[str, float] | None] = [None] * len(wavs)
+    current = -1
 
-    def keep(line: str) -> bool:
-        lines.append(line)
-        if progress is not None and (m := _DETECT_FILE.search(line)):
-            done = [str(w) for w in wavs].index(m.group(1)) if m.group(1) in map(str, wavs) else 0
-            progress(done / len(wavs))
+    def read(line: str) -> bool:
+        nonlocal current
+        if m := _FILE.search(line):
+            current = names.index(m.group(1)) if m.group(1) in names else -1
+            if on_file is not None and current >= 0:
+                on_file(current)
+        elif current >= 0:
+            if m := _SEGMENT.search(line):
+                segments[current].append((float(m.group(1)), float(m.group(2))))
+            elif m := _DETECTED.search(line):
+                guesses[current] = (m.group(1), float(m.group(2)))
         return False
 
-    run([settings.whisper_bin, "-m", settings.whisper_model_path, "-l", "auto", "-dl",
-         "-t", settings.whisper_threads, "--vad", "-vm", settings.vad_model_path, *wavs],
-        timeout=30 * 60, on_line=keep)
-    found: dict[str, tuple[str, float]] = {}
-    current = ""
-    for line in lines:
-        if m := _DETECT_FILE.search(line):
-            current = m.group(1)
-        elif (m := _DETECTED.search(line)) and current:
-            found[current] = (m.group(1), float(m.group(2)))
-    return [found.get(str(w)) for w in wavs]
+    run([settings.whisper_bin, "-m", settings.detect_model_path, "-l", "auto", "-dl",
+         "-t", settings.whisper_threads, *extra, *wavs], timeout=30 * 60, on_line=read)
+    return segments, guesses
 
 
-def clip_languages(wavs: list[Path | None], settings: Settings,
-                   progress: Callable[[float], None] | None = None) -> list[str]:
-    """The language to transcribe and caption each recording in: the alternative language (Russian) when
-    that is what is mostly spoken in it, else the main one. None = a clip without sound."""
+def _cut_wav(wav: Path, pieces: list[tuple[Path, float, float]]) -> None:
+    """Write stretches (seconds) of one WAV as their own files."""
+    with wave.open(str(wav), "rb") as fh:
+        params, rate, width = fh.getparams(), fh.getframerate(), fh.getsampwidth() * fh.getnchannels()
+        pcm = fh.readframes(fh.getnframes())
+    for out, a, b in pieces:
+        with wave.open(str(out), "wb") as fh:
+            fh.setparams(params)
+            fh.writeframes(pcm[round(max(0.0, a) * rate) * width:round(b * rate) * width])
+
+
+def _sentence_languages(guesses: list[tuple[float, float, str | None]], main: str) -> list[Span]:
+    """Too short to tell (None): the nearest sentence's language if it is close, else the main one."""
+    out = []
+    for a, b, lang in guesses:
+        if lang is None:
+            near = [(max(c - b, a - d), other) for c, d, other in guesses if other is not None]
+            gap, lang = min(near, default=(NEIGHBOUR + 1, main))
+            lang = lang if gap <= NEIGHBOUR else main
+        out.append((a, b, lang))
+    return out
+
+
+def sentence_languages(wavs: list[Path | None], settings: Settings,
+                       progress: Callable[[float], None] | None = None) -> list[list[Span]]:
+    """For each recording (None = a clip without sound) its sentences and the language each is spoken in:
+    the alternative language (Russian) or the main one. A few words of the other language inside a sentence
+    do not change it. Speech is found by VAD, the language by a small model (0.9 s a sentence on 2 threads;
+    95 of 96 short Hebrew and Russian phrases right, also with wind)."""
+    nothing: list[list[Span]] = [[] for _ in wavs]
     main, alt = settings.language, settings.alt_language
-    languages = [main] * len(wavs)
     heard = [(i, w) for i, w in enumerate(wavs) if w is not None]
     if not alt or alt == main or main == "auto" or not heard:
-        return languages
-    if not settings.vad_model_path.exists():
-        log.warning("no VAD model (%s): not telling %s from %s", settings.vad_model_path, main, alt)
-        return languages
+        return nothing
+    missing = [p for p in (settings.vad_model_path, settings.detect_model_path) if not p.exists()]
+    if missing:
+        log.warning("not telling %s from %s: no %s", main, alt, ", ".join(map(str, missing)))
+        return nothing
+    pieces: list[tuple[int, float, float, Path | None]] = []      # recording, start, end, its own WAV
     try:
-        found = detect_languages([w for _, w in heard], settings, progress)
+        segments, _ = _detect([w for _, w in heard], settings, [
+            "--vad", "-vm", settings.vad_model_path, "-vsd", str(SENTENCE_PAUSE_MS), "-vmsd", str(MAX_SENTENCE)])
+        for (i, wav), found in zip(heard, segments):
+            own = []
+            for j, (a, b) in enumerate(found):
+                part = wav.with_name(f"{wav.stem}_s{j}.wav") if b - a >= SHORT else None
+                pieces.append((i, a, b, part))
+                if part is not None:
+                    own.append((part, a - PAD / 2, b + PAD / 2))
+            _cut_wav(wav, own)
+        parts = [part for *_, part in pieces if part is not None]
+        guesses = _detect(parts, settings, [], None if progress is None or not parts else
+                          lambda n: progress(n / len(parts)))[1] if parts else []
     except PipelineError as exc:                # transcribing in the main language beats failing
         log.warning("language detection failed: %s", exc)
-        return languages
-    for (i, _), guess in zip(heard, found):
-        if guess and guess[0] in LANGUAGE_FAMILY.get(alt, {alt}) and guess[1] >= MIN_LANGUAGE_P:
-            languages[i] = alt
-        log.info("speech %d: %s → %s", i + 1, guess, languages[i])
-    return languages
+        return nothing
+    finally:
+        for *_, part in pieces:
+            if part is not None:
+                part.unlink(missing_ok=True)
+    said = dict(zip(parts, guesses))
+    result: list[list[Span]] = [[] for _ in wavs]
+    for i, _ in heard:
+        rows = []
+        for n, a, b, part in pieces:
+            if n != i:
+                continue
+            lang = None
+            if part is not None:
+                guess = said.get(part)
+                ok = guess and guess[0] in LANGUAGE_FAMILY.get(alt, {alt}) and guess[1] >= MIN_LANGUAGE_P
+                lang = alt if ok else main
+                log.info("speech %d, %.1f–%.1fs: %s → %s", n + 1, a, b, guess, lang)
+            rows.append((a, b, lang))
+        result[i] = _sentence_languages(rows, main)
+    return result
+
+
+def base_language(sentences: list[Span], main: str) -> str:
+    """The language mostly spoken in a clip (no speech: the main one)."""
+    seconds: dict[str, float] = {}
+    for a, b, lang in sentences:
+        seconds[lang] = seconds.get(lang, 0.0) + (b - a)
+    return max(seconds, key=lambda k: (seconds[k], k == main), default=main)
+
+
+def language_spans(duration: float, sentences: list[Span], base: str) -> list[Span]:
+    """The whole clip as stretches with one language each: the sentences in another language than `base`
+    (padded a little, never into a neighbouring sentence), and `base` everywhere else."""
+    other: list[list] = []
+    for i, (a, b, lang) in enumerate(sentences):
+        if lang == base:
+            continue
+        before = (sentences[i - 1][1] + a) / 2 if i else 0.0
+        after = (b + sentences[i + 1][0]) / 2 if i + 1 < len(sentences) else duration
+        start, end = max(0.0, a - PAD, min(before, a)), min(duration, b + PAD, max(after, b))
+        if other and other[-1][2] == lang and (i == 0 or sentences[i - 1][2] == lang):
+            other[-1][1] = end                   # one stretch with the sentence before
+        else:
+            other.append([start, end, lang])
+    spans, at = [], 0.0
+    for a, b, lang in other:
+        if a - at >= 0.3:
+            spans.append((at, a, base))
+        spans.append((a, b, lang))
+        at = b
+    if duration - at >= 0.3 or not spans:
+        spans.append((at, duration, base))
+    return spans
+
+
+def transcribe_spans(wav: Path, spans: list[Span], settings: Settings,
+                     progress: Callable[[float], None] | None = None) -> list[Word]:
+    """The recording in one language: as it is. Several: each language's stretches together."""
+    languages = {lang for *_, lang in spans}
+    if len(languages) <= 1:
+        return transcribe(wav, settings, next(iter(languages)) if languages else settings.language, progress)
+    return transcribe_mixed(wav, [(a, b) for a, b, _ in spans], [lang for *_, lang in spans], settings, progress)
 
 
 def transcribe_mixed(wav: Path, spans: list[tuple[float, float]], languages: list[str], settings: Settings,
                      progress: Callable[[float], None] | None = None) -> list[Word]:
-    """One timeline of clips (start, end in seconds) spoken in different languages: the clips of each
-    language are transcribed together, and the words put back at their timeline times."""
+    """One recording with stretches (start, end in seconds) in different languages: the stretches of each
+    language are transcribed together, and the words put back at their own times."""
     with wave.open(str(wav), "rb") as fh:
         params, rate, width = fh.getparams(), fh.getframerate(), fh.getsampwidth() * fh.getnchannels()
         pcm = fh.readframes(fh.getnframes())
@@ -289,6 +393,10 @@ def load(path: Path) -> list[Word]:
     return [Word(**w) for w in json.loads(path.read_text(encoding="utf-8"))]
 
 
+def _russian(text: str) -> bool:
+    return any("\u0400" <= ch <= "\u04ff" for ch in text)
+
+
 def to_lines(words: list[Word], max_words: int = 4, max_gap: float = 0.6, max_chars: int = 22) -> list[list[Word]]:
     """Group words into caption lines: break on pauses, punctuation and length."""
     lines: list[list[Word]] = []
@@ -298,6 +406,7 @@ def to_lines(words: list[Word], max_words: int = 4, max_gap: float = 0.6, max_ch
             gap = w.start - current[-1].end
             chars = sum(len(x.text) + 1 for x in current) + len(w.text)
             if (len(current) >= max_words or gap > max_gap or chars > max_chars
+                    or _russian(w.text) != _russian(current[-1].text)     # never two languages on one line
                     or current[-1].text[-1:] in ".?!,…"):
                 lines.append(current)
                 current = []

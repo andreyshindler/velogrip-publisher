@@ -81,6 +81,11 @@ RUN npm install -g --omit=dev --no-fund --no-audit \
  && npm cache clean --force \
  && hyperframes browser ensure
 
+# The small whisper model that tells which language each sentence is spoken in (Hebrew / Russian)
+RUN mkdir -p /opt/velogrip/models \
+ && curl -fsSL -o /opt/velogrip/models/ggml-base.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin \
+ && echo "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe  /opt/velogrip/models/ggml-base.bin" | sha256sum -c -
+
 # Offline assets for compositions: GSAP + Hebrew/Latin font and Cyrillic (no CDN at render time)
 COPY docker/vendor/package.json /opt/velogrip/vendor-src/package.json
 RUN cd /opt/velogrip/vendor-src \

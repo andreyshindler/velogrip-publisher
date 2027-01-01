@@ -7,6 +7,7 @@ import logging
 import os
 import re
 from pathlib import Path
+from typing import Sequence
 
 from . import plan as plan_mod
 from . import templates, vocab
@@ -70,7 +71,9 @@ from context; a short odd word right after an exclamation is often a misheard ex
 (whisper hears "סעמק" as "סעמך", "שמור", "שמר" or "סמר": "אך שמור", "אח שמר" → "אח סעמק"). \
 Most VeloGrip clips are a riding coach explaining technique: a word that makes a coaching sentence odd \
 is probably misheard (e.g. "זה הרבה סיבובים" was really "זה דגש על סיבובים"). The owner often signs off \
-with "ונפגש בשבילים" (whisper wrote "ואני אפגש בשבילים").
+with "ונפגש בשבילים" (whisper wrote "ואני אפגש בשבילים"). The owner's family also speaks Russian: a whole \
+Russian phrase that the transcript wrote in Hebrew letters ("דת מרוז") is captioned in Russian ("Дед Мороз"); \
+a single Russian word inside a Hebrew sentence stays in Hebrew letters.
 - `original_volume` 0–2 (1 = unchanged).
 - `music`: {music_rule}
 - `music_volume` 0–1.5: the music's level where nobody speaks (0.5 = normal, 0.8 = loud for action-only clips); it is lowered automatically under speech, so explanations stay clear.
@@ -192,17 +195,19 @@ stops making sense (a greeting comes before anything that says "again")."""
 LANGUAGE_NAMES = {"he": "Hebrew", "ru": "Russian", "en": "English"}
 
 
-def language_note(clips: list[dict] | None, language: str = "", main: str = "he") -> str:
+def language_note(clips: list[dict] | None, language: str = "", also: Sequence[str] = (), main: str = "he") -> str:
     """When some of the speech is not Hebrew: which clip is in what, and what stays Hebrew."""
-    spoken = [c.get("language") or main for c in clips] if clips else [language or main]
-    if all(code == main for code in spoken):
+    spoken = [(c.get("language") or main, c.get("also") or []) for c in clips] if clips else [(language or main, also)]
+    if all(code == main and not more for code, more in spoken):
         return ""
-    names = [LANGUAGE_NAMES.get(code, code) for code in spoken]
+    names = [LANGUAGE_NAMES.get(code, code) + "".join(f", with some sentences in {LANGUAGE_NAMES.get(m, m)}"
+                                                      for m in more) for code, more in spoken]
     lines = [f"- clip {n}: {name}" for n, name in enumerate(names, 1)] if clips else [f"- the clip: {names[0]}"]
     return "\n".join(["", "## Spoken language", *lines,
-                      "`caption_lines` are written in the language spoken in that clip, in its own script (Russian "
-                      "in Cyrillic letters): never translate them and never write Russian speech in Hebrew letters. "
-                      "A few words of the other language inside a clip stay as the transcript has them. Everything "
+                      "Each `caption_lines` line is written in the language of the sentence spoken there, in its "
+                      "own script (Russian in Cyrillic letters): never translate it and never write a Russian "
+                      "sentence in Hebrew letters. A few words of the other language inside a sentence stay as "
+                      "the transcript has them. Everything "
                       "else you write (hook, card, ig_caption, summary) is in Hebrew, whatever the speech is.", ""])
 
 
@@ -210,11 +215,11 @@ def build_prompt(*, instruction: str, info: MediaInfo, words: list[Word], interv
                  max_seconds: float, previous: EditPlan | None = None, feedback: str = "",
                  uploaded_music: bool = False, tracks: list[str] | None = None,
                  clips: list[dict] | None = None, order: str = "sent", template: str = "",
-                 pattern: str = "", language: str = "") -> str:
+                 pattern: str = "", language: str = "", also: Sequence[str] = ()) -> str:
     order_rule = ORDER_EDITOR if order == "editor" else ORDER_SENT
     chosen = templates.brief(template, pattern)
     chosen = f"\n## The pattern the owner chose\n{chosen}\n" if chosen else ""
-    chosen = language_note(clips, language) + chosen
+    chosen = language_note(clips, language, also) + chosen
     revision = ""
     if previous is not None:
         revision = REVISION.format(previous=json.dumps(previous.to_dict(), ensure_ascii=False),
@@ -313,7 +318,7 @@ def make_plan(*, job_dir: Path, settings: Settings, instruction: str, info: Medi
               interval: float, max_seconds: float, previous: EditPlan | None = None,
               feedback: str = "", uploaded_music: bool = False, tracks: list[str] | None = None,
               clips: list[dict] | None = None, order: str = "sent", template: str = "",
-              pattern: str = "", language: str = "") -> EditPlan:
+              pattern: str = "", language: str = "", also: Sequence[str] = ()) -> EditPlan:
     cuts = [c["offset"] for c in clips or []][1:]
     if settings.editor != "claude":
         target = previous.duration if previous else min(max_seconds, 30.0)
@@ -332,7 +337,7 @@ def make_plan(*, job_dir: Path, settings: Settings, instruction: str, info: Medi
     prompt = build_prompt(instruction=instruction, info=info, words=words, interval=interval,
                           max_seconds=max_seconds, previous=previous, feedback=feedback,
                           uploaded_music=uploaded_music, tracks=tracks, clips=clips, order=order,
-                          template=template, pattern=pattern, language=language)
+                          template=template, pattern=pattern, language=language, also=also)
     note = vocab.editor_note()
     if note:
         prompt += "\n\n" + note
