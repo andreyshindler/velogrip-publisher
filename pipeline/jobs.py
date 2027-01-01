@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import secrets
 import shutil
 import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
+
+log = logging.getLogger("pipeline.jobs")
 
 
 class Job:
@@ -35,6 +38,7 @@ class Job:
         job_id = job_id or time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(3)
         path = jobs_dir / job_id
         path.mkdir()
+        log.info("%s: job folder created", job_id)
         return cls(path)
 
     @classmethod
@@ -56,7 +60,21 @@ class Job:
         return target
 
     def cleanup(self) -> None:
+        """Delete the folder with everything in it. Logged, also when something could not be deleted."""
+        if not self.path.exists():
+            return
+        files = [p for p in self.path.rglob("*") if p.is_file()]
+        size = 0
+        for p in files:
+            try:
+                size += p.stat().st_size
+            except OSError:
+                pass
         shutil.rmtree(self.path, ignore_errors=True)
+        if self.path.exists():
+            log.warning("%s: job folder NOT fully deleted", self.id)
+        else:
+            log.info("%s: job folder deleted (%d files, %.0f MB)", self.id, len(files), size / 1e6)
 
 
 @contextmanager
@@ -78,6 +96,6 @@ def sweep_stale(jobs_dir: Path, max_age_hours: float) -> list[str]:
     cutoff = time.time() - max_age_hours * 3600
     for entry in jobs_dir.iterdir():
         if entry.is_dir() and entry.stat().st_mtime < cutoff:
-            shutil.rmtree(entry, ignore_errors=True)
+            Job(entry).cleanup()
             removed.append(entry.name)
     return removed

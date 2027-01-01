@@ -95,6 +95,15 @@ class Task:
         """Same edit with one thing changed by the owner: no AI plan, the IG caption is kept."""
         return self.music_only or self.captions is not None or self.plan is not None
 
+    def __str__(self) -> str:
+        """For the log: what is being done, without the owner's words."""
+        what = ({"new": f"new reel, {len(self.sources) or 1} clip(s)", "render": "render the approved shots",
+                 "style": "style analysis"}.get(self.kind)
+                or ("changes from the edit screen" if self.plan is not None else
+                    "caption text" if self.captions is not None else
+                    "music" if self.music_only else "re-edit by the AI editor"))
+        return f"{self.job_id}: {what}"
+
 
 # ------------------------------------------------------------------------------- helpers
 def _bs(ctx_or_app) -> BotSettings:
@@ -241,13 +250,18 @@ def _progress(app: Application, chat_id: int, message_id: int | None):
 PROGRESS_EVERY = 2.0   # seconds between redraws of the progress message (Telegram allows ~1 edit/s per chat)
 
 
-def _tracked(app: Application, chat_id: int, message_id: int | None, stages: tuple[str, ...]):
-    """A Tracker plus the callback the pipeline thread calls; a new step is drawn at once."""
+def _seconds(durations: dict[str, float]) -> str:
+    return ", ".join(f"{step} {t:.0f}s" for step, t in durations.items())
+
+
+def _tracked(app: Application, chat_id: int, message_id: int | None, stages: tuple[str, ...], job_id: str):
+    """A Tracker plus the callback the pipeline thread calls; a new step is logged and drawn at once."""
     tracker = Tracker(stages, expected=Timings().load())
     loop = asyncio.get_running_loop()
 
     def report(stage: str, fraction: float | None = None) -> None:
         if tracker.update(stage, fraction):
+            log.info("%s: step %s", job_id, stage)
             asyncio.run_coroutine_threadsafe(set_status(app.bot, chat_id, message_id, tracker.text()), loop)
     return tracker, report
 
@@ -271,6 +285,7 @@ async def enqueue(app: Application, task: Task, reply_to: Message | None = None)
     text = texts.QUEUED.format(pos=ahead + 1) if ahead else texts.QUEUED_FIRST
     status = await (reply_to.reply_text(text) if reply_to else app.bot.send_message(task.chat_id, text))
     task.status_message_id = status.message_id
+    log.info("queued %s (%d ahead)", task, ahead)
     await queue.put(task)
 
 
@@ -316,6 +331,7 @@ async def worker(app: Application) -> None:
     while True:
         task: Task = await queue.get()
         app.bot_data["busy"] = task
+        log.info("started %s", task)
         try:
             await (run_style(app, task) if task.kind == "style" else run_task(app, task))
         except Exception:  # never let one job kill the worker
@@ -348,6 +364,7 @@ async def run_task(app: Application, task: Task) -> None:
     jobs_dir = _jobs_dir(app)
     state = JobState.load(jobs_dir, task.job_id)
     if state is None:          # deleted while waiting in the queue
+        log.info("%s: deleted before its turn", task.job_id)
         return
     job = Job.open(jobs_dir, task.job_id)
     state.status = WORKING
@@ -357,7 +374,7 @@ async def run_task(app: Application, task: Task) -> None:
     rehear = (task.kind == "revise" and not task.quick
               and pipeline.speech_outdated(job))
     stages = (("transcribe",) if rehear else ()) + _stages(task, preview)
-    tracker, progress = _tracked(app, task.chat_id, task.status_message_id, stages)
+    tracker, progress = _tracked(app, task.chat_id, task.status_message_id, stages, task.job_id)
     app.bot_data["tracker"] = (task.job_id, tracker)          # the edit screen shows it too
     redraw = asyncio.create_task(_redraw(app, task.chat_id, task.status_message_id, tracker))
     memory.on_wait.set(tracker.waiting)
@@ -423,11 +440,13 @@ async def run_task(app: Application, task: Task) -> None:
         return
 
     if JobState.load(jobs_dir, task.job_id) is None:   # deleted while rendering
+        log.info("%s: deleted while it was being made", task.job_id)
         return
     if preview:                                       # stop here: the owner checks the shots
         state.took = tracker.durations()
         Timings().learn(state.took)
         await send_board(app, state)
+        log.info("done %s → shots sent for approval (%s)", task, _seconds(state.took))
     else:
         if state.draft_message_id is not None:
             state.revisions += 1
@@ -436,7 +455,7 @@ async def run_task(app: Application, task: Task) -> None:
         state.status, state.cover = DRAFT, None
         if task.cover is not None:
             state.cover = round(min(task.cover, max(0.0, float(result.get("duration") or 0) - 0.1)), 2)
-        took = tracker.durations()
+        took = worked = tracker.durations()
         if not task.quick:                     # a music swap / text fix skips the AI plan: not a usual job
             Timings().learn(took)              # the next progress bar is paced by how long this one took
         if task.kind == "render":              # "made in" counts the planning before the approval too
@@ -450,6 +469,8 @@ async def run_task(app: Application, task: Task) -> None:
         job.file("plan_prev.json").unlink(missing_ok=True)
         await remove_buttons(app.bot, state.chat_id, board)
         await send_draft(app, state, result)
+        log.info("done %s → draft %d sent, %.1fs of video, %.0f MB (%s)", task, state.revisions + 1,
+                 float(result.get("duration") or 0), job.file("draft.mp4").stat().st_size / 1e6, _seconds(worked))
     try:
         await app.bot.delete_message(task.chat_id, task.status_message_id)
     except TelegramError:
@@ -714,7 +735,7 @@ async def board_action(context, state: JobState, job: Job, choice: str, query) -
 async def run_style(app: Application, task: Task) -> None:
     """Analyse a reference reel and send back its frame sheets, cut rhythm and transcript."""
     job = Job.open(_jobs_dir(app), task.job_id)
-    tracker, progress = _tracked(app, task.chat_id, task.status_message_id, STYLE)
+    tracker, progress = _tracked(app, task.chat_id, task.status_message_id, STYLE, task.job_id)
     redraw = asyncio.create_task(_redraw(app, task.chat_id, task.status_message_id, tracker))
     memory.on_wait.set(tracker.waiting)
     try:
@@ -779,6 +800,7 @@ async def do_publish(app: Application, job_id: str, *, note: str = "") -> None:
     state.scheduled_at = None
     state.save(jobs_dir)
     job = Job.open(jobs_dir, job_id)
+    log.info("publishing %s", job_id)
     status = await app.bot.send_message(state.chat_id, (note + "\n" if note else "") + texts.STAGES["container"],
                                         reply_parameters=reply_to(state.draft_message_id))
     progress = _progress(app, state.chat_id, status.message_id)
@@ -795,6 +817,7 @@ async def do_publish(app: Application, job_id: str, *, note: str = "") -> None:
         await remove_buttons(app.bot, state.chat_id, state.draft_message_id)
         await app.bot.send_message(state.chat_id, "👇", reply_markup=draft_keyboard(job_id))
         return
+    log.info("done %s → published", job_id)
     job.cleanup()   # published: nothing to keep
     app.bot_data.setdefault("published", {})[job_id] = res.get("permalink") or ""    # for the edit screen
     await set_status(app.bot, state.chat_id, status.message_id,
@@ -815,6 +838,7 @@ async def _scheduled_publish(context: ContextTypes.DEFAULT_TYPE) -> None:
 def schedule(app: Application, job_id: str, when: datetime) -> None:
     cancel_schedule(app, job_id)
     app.job_queue.run_once(_scheduled_publish, when=when, data=job_id, name=f"publish:{job_id}")
+    log.info("%s: scheduled for %s", job_id, when.isoformat(timespec="minutes"))
 
 
 # ------------------------------------------------------------------------------- handlers
@@ -832,6 +856,30 @@ async def only_owner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if user is None or user.id not in _bs(context).allowed_users:
         log.warning("ignored update from user %s", user.id if user else "?")
         raise ApplicationHandlerStop
+    log.info("owner: %s", describe_update(update))
+
+
+def describe_update(update: Update) -> str:
+    """What the owner sent or pressed, for the log: the kind and the size, never the words."""
+    query, msg = update.callback_query, update.effective_message
+    if query is not None:
+        return f"button {clip(query.data or '?', 64)}"
+    if msg is None:
+        return "update without a message"
+    text = msg.text or ""
+    if text.startswith("/"):
+        return f"command {clip(text.split()[0], 40)}"
+    if text:
+        what = f"text, {len(text)} characters"
+    else:
+        what = "a message of another kind"
+        for kind in ("video", "voice", "audio", "document", "photo"):
+            found = getattr(msg, kind, None)
+            if found:
+                size = getattr(found[-1] if kind == "photo" else found, "file_size", None) or 0
+                what = f"{kind}, {size / 1e6:.1f} MB"
+                break
+    return what + (" (a reply)" if msg.reply_to_message else "")
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -924,6 +972,8 @@ async def fetch_telegram_file(context: ContextTypes.DEFAULT_TYPE, file_id: str, 
         await asyncio.to_thread(shutil.copyfile, saved, target)
         try:
             saved.unlink(missing_ok=True)
+            log.info("took a file of %.1f MB from the Bot API server and deleted its copy there",
+                     target.stat().st_size / 1e6)
         except OSError:
             log.warning("could not delete %s on the Bot API server volume", saved)
     else:
@@ -1727,10 +1777,12 @@ async def cmd_music(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await msg.reply_text(texts.MUSIC_NOT_FOUND.format(name=args[1]))
         else:
             track.path.unlink(missing_ok=True)
+            log.info("deleted from the music library: %s", track.name)
             await msg.reply_text(texts.MUSIC_DELETED.format(name=track.name))
         return
     if args and args[0] in ("בטל", "cancel"):
         _clear(root / "next", "next")
+        log.info("deleted the song that waited for the next reel")
         await msg.reply_text(texts.MUSIC_NEXT_CLEARED)
         return
     tracks = music_lib.library(root)
@@ -1879,6 +1931,7 @@ async def on_music_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.edit_message_text(texts.MUSIC_KEPT_NEXT.format(name=name))
         elif action == "mc":
             _clear(track.parent, "next")
+            log.info("deleted the song that waited for the next reel")
             await query.edit_message_text(texts.MUSIC_NEXT_CLEARED)
         else:
             lib = root / "library"
@@ -1886,6 +1939,7 @@ async def on_music_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             stem = music_lib.safe_name(name) or "מוזיקה"
             _clear(lib, stem)
             shutil.move(str(track), lib / f"{stem}{track.suffix.lower()}")
+            log.info("saved to the music library: %s", stem)
             (track.parent / "next.json").unlink(missing_ok=True)
             await query.edit_message_text(texts.MUSIC_SAVED_LIBRARY.format(name=stem))
         return
@@ -2049,7 +2103,7 @@ async def sweep(context: ContextTypes.DEFAULT_TYPE) -> None:
             await remove_buttons(app.bot, st.chat_id, st.draft_message_id)
             await remove_buttons(app.bot, st.chat_id, st.board_message_id)
             Job(entry).cleanup()
-            log.info("swept stale draft %s", st.job_id)
+            log.info("%s: that was an old draft nobody approved", st.job_id)
 
 
 async def recover(app: Application) -> None:
@@ -2144,6 +2198,7 @@ async def delete_reel(app: Application, state: JobState) -> None:
     if awaiting.get(state.chat_id, ("", ""))[1] == state.job_id:
         awaiting.pop(state.chat_id)
     Job.open(_jobs_dir(app), state.job_id).cleanup()
+    log.info("%s: the owner deleted this reel", state.job_id)
     for message_id in {state.draft_message_id, state.board_message_id}:
         await remove_buttons(app.bot, state.chat_id, message_id)
 

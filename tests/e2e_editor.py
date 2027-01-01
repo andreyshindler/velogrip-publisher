@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import sys
 import time
@@ -102,6 +103,11 @@ async def main(clips: list[Path]) -> None:
     os.environ.update(TELEGRAM_BOT_TOKEN="123:fake", TELEGRAM_ALLOWED_USER_ID=str(OWNER), TELEGRAM_API_URL=fake.url,
                       TELEGRAM_LOCAL_MODE="0", EDITOR_URL=address, EDITOR_PORT=str(port), IG_ACCESS_TOKEN="fake",
                       IG_USER_ID="1", IG_GRAPH_URL=f"{fake.url}/graph", IG_RUPLOAD_URL=f"{fake.url}/rupload")
+    from bot import logs
+    logging.basicConfig(level=logging.INFO, format=logs.FORMAT)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("apscheduler").setLevel(logging.WARNING)
+    logs.keep()                                   # RUN_DIR/logs/bot.log shows what the log says about all this
     from bot import config as bot_config
     from bot.app import build_app, post_init, post_stop
     from pipeline import config as pipeline_config

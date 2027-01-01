@@ -61,6 +61,27 @@ class Logs(unittest.IsolatedAsyncioTestCase):
         Path(f"{self.log}.1").unlink()
         self.assertEqual(await self.get(), "\n")
 
+    async def test_every_message_is_described_without_its_words(self):
+        from bot.app import describe_update
+
+        def update(query=None, **message):
+            kinds = dict.fromkeys(("text", "video", "voice", "audio", "document", "photo", "reply_to_message"))
+            return SimpleNamespace(callback_query=query, effective_message=SimpleNamespace(**{**kinds, **message}))
+        size = SimpleNamespace(file_size=12_340_000)
+        for want, sent in (("command /music", update(text="/music מחק שיר סודי")),
+                           ("text, 8 characters", update(text="סוד גדול")),
+                           ("text, 8 characters (a reply)", update(text="סוד גדול", reply_to_message=object())),
+                           ("video, 12.3 MB", update(video=size)), ("photo, 12.3 MB", update(photo=(size, size))),
+                           ("a message of another kind", update()),
+                           ("button del:1", update(query=SimpleNamespace(data="del:1")))):
+            self.assertEqual(describe_update(sent), want)
+
+    async def test_strangers_cannot_fill_the_log(self):
+        with self.assertLogs("bot.web", "WARNING") as logged:
+            for _ in range(30):
+                await self.get(401, key="wrong")
+        self.assertEqual(len(logged.output), 1)
+
     async def test_secrets_are_blanked(self):
         secrets = ["instagram-secret", KEY, BOT, "sk-ant-oat01-abc_DEF-1", "EAA" + "x1" * 20, MEDIA]
         self.log.write_text("\n".join([f"POST https://api.telegram.org/bot{BOT}/sendVideo", "token=instagram-secret",

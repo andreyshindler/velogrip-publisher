@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import datetime
 
 from telegram.ext import Application
@@ -43,8 +44,10 @@ async def _make_preview(app: Application, job_id: str, current: dict) -> None:
     async with lock:                               # one at a time
         try:
             job = Job.open(bot._jobs_dir(app), job_id)
+            began = time.monotonic()
             await asyncio.to_thread(workbench.build_proxy, job, bot._ps(app),
                                     lambda f: current.update(fraction=f))
+            log.info("%s: preview ready (%.0fs)", job_id, time.monotonic() - began)
         except FileNotFoundError:                  # the reel was deleted or published meanwhile
             current["failed"] = True
         except Exception as exc:
@@ -137,6 +140,11 @@ class Actions:
             raise web.Refused(str(exc)) from exc
         state, job = self._editable(job_id, body)      # nothing else touched it meanwhile
         review = state.status == REVIEW
+        parts = [name for name, there in (
+            ("the video", changed), (f"{len(fixes)} caption line(s)", fixes), ("a request to the editor", ask),
+            ("post text", caption is not None and caption.strip() != state.caption.strip()),
+            ("cover", cover is not None and cover != state.cover)) if there]
+        log.info("%s: edit screen changes: %s", job_id, ", ".join(parts) or "none")
         if review or ask:                              # the post's text travels with the plan
             if caption is not None:
                 plan["ig_caption"], plan["hashtags"] = caption.strip(), []
@@ -154,6 +162,7 @@ class Actions:
             if cover is not None:
                 state.cover = round(float(cover), 2)
             state.save(jobs_dir)
+            log.info("done %s → saved, nothing to render", job_id)
             return {"render": False, **await self.open(job_id, body)}
 
         bot.cancel_schedule(app, job_id)
@@ -212,6 +221,7 @@ class Actions:
         bot.cancel_schedule(self.app, job_id)
         state.status, state.scheduled_at = DRAFT, None
         state.save(self.jobs_dir)
+        log.info("%s: the schedule was cancelled", job_id)
         await self.app.bot.send_message(state.chat_id, texts.UNSCHEDULED, reply_markup=bot.draft_keyboard(job_id))
         return await self.status(job_id, body)
 

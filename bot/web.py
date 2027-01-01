@@ -126,6 +126,7 @@ class Server:
         self.settings, self.jobs_dir, self.music_dir, self.actions = settings, jobs_dir, music_dir, actions
         self.grabs = asyncio.Semaphore(2)          # ffmpeg runs for still pictures at the same time
         self.runner: web.AppRunner | None = None
+        self.strangers, self.strangers_logged = 0, -60.0
         app = web.Application(client_max_size=256 * 1024, middlewares=[self._headers])
         app.router.add_get("/", self._page)
         app.router.add_get("/health", self._health)
@@ -175,21 +176,31 @@ class Server:
     async def _health(self, request):
         return web.json_response({"app": "velogrip-reels", "nonce": NONCE})
 
+    def _refused(self, what: str) -> None:
+        """Somebody without permission: counted, and logged at most once a minute so it cannot fill the log."""
+        self.strangers += 1
+        if time.monotonic() - self.strangers_logged >= 60:
+            log.warning("refused %d request(s) without permission, the last one for %s", self.strangers, what)
+            self.strangers, self.strangers_logged = 0, time.monotonic()
+
     async def _logs(self, request):
         """?name=bot|deploy&lines=300"""
         if not logs.enabled():
             raise web.HTTPNotFound()
         if not logs.allowed(request.headers.get("X-Logs-Token", "")):
+            self._refused("the log")
             raise web.HTTPUnauthorized()
         name, lines = request.query.get("name", "bot"), request.query.get("lines", "300")
         if name not in logs.NAMES or not re.fullmatch(r"[0-9]{1,5}", lines):
             raise web.HTTPBadRequest()
+        log.info("the %s log was read from outside (%s lines)", name, lines)
         return web.Response(text=await asyncio.to_thread(logs.tail, name, int(lines)))
 
     async def _api(self, request):
         scheme, _, raw = request.headers.get("Authorization", "").partition(" ")
         user = check_init_data(raw, self.settings.token, self.settings.allowed_users) if scheme == "tma" else None
         if user is None:
+            self._refused("the edit screen")
             return web.json_response({"error": "auth", "message": texts.EDIT_ERRORS["auth"]}, status=401)
         try:
             body = await request.json()
@@ -198,9 +209,12 @@ class Server:
         job_id = body.get("job") if isinstance(body, dict) else None
         if not isinstance(job_id, str) or not JOB_ID.match(job_id):
             return web.json_response({"error": "gone", "message": texts.EDIT_ERRORS["gone"]}, status=404)
+        if request.match_info["action"] != "status":             # that one is asked every 2 seconds
+            log.info("edit screen: %s %s", request.match_info["action"], job_id)
         try:
             data = await getattr(self.actions, request.match_info["action"])(job_id, body)
         except Refused as exc:
+            log.info("edit screen: %s refused for %s: %s", request.match_info["action"], job_id, exc.key)
             return web.json_response({"error": exc.key, "message": texts.EDIT_ERRORS.get(exc.key, exc.key)},
                                      status=404 if exc.key == "gone" else 409)
         except Exception:

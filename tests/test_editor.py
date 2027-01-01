@@ -296,9 +296,21 @@ class Screen(test_storyboard.Storyboard):
                 "lines": {"0": "מבט קדימה, תמיד"},
                 "shots": [{k: s[k] for k in ("id", "start", "end")} for s in (shown["shots"][2], shown["shots"][1])]}
         before, mark = len(self.drafts), len(self.fake.calls)
-        answer = await self.call("apply", **edit)
-        self.assertTrue(answer["render"])
-        draft = await self.video(mark)
+        with self.assertLogs(level="INFO") as logged:
+            answer = await self.call("apply", **edit)
+            self.assertTrue(answer["render"])
+            draft = await self.video(mark)
+            await self.settled()
+            for _ in range(100):
+                if "done" in logged.output[-1]:
+                    break
+                await asyncio.sleep(0.05)
+        said = "\n".join(logged.output)                     # the whole way is in the log, the owner's words are not
+        for part in ("edit screen changes: the video, 1 caption line(s), post text, cover",
+                     "queued", "started", f"{self.state()[0].name}: changes from the edit screen → draft 2 sent, 16.8s"):
+            self.assertIn(part, said)
+        for words in ("טקסט שלי", "מבט קדימה", "כותרת"):
+            self.assertNotIn(words, said)
         self.assertIn("טיוטה 2", draft["caption"])
         self.assertIn("טקסט שלי", draft["caption"])
         self.assertEqual(len(self.drafts), before + 1)
@@ -392,8 +404,9 @@ class Screen(test_storyboard.Storyboard):
     async def test_delete_from_the_list(self):
         draft = await self.draft()
         job, state = self.state()
+        mark = len(self.fake.calls)
         self.press(draft, "re:")                            # an open question about this reel
-        await self.said("מה לשנות")
+        await self.said("מה לשנות", mark)
         mark = len(self.fake.calls)
         self.fake.send_text(OWNER, "/edit")
         self.press(await self.said("איזה ריל לערוך", mark), "rmlist")
@@ -405,8 +418,13 @@ class Screen(test_storyboard.Storyboard):
         self.press(await self.said("איזה ריל למחוק", mark), "rmback")
         await self.said("איזה ריל לערוך", mark)
         self.assertTrue(job.exists())
-        self.press(sure, "rmyes:")
-        await self.said("אין כרגע ריל פתוח", mark)
+        with self.assertLogs(level="INFO") as logged:
+            self.press(sure, "rmyes:")
+            await self.said("אין כרגע ריל פתוח", mark)
+        said = "\n".join(logged.output)
+        for part in (f"owner: button rmyes:{job.name}", f"{job.name}: job folder deleted (",
+                     f"{job.name}: the owner deleted this reel"):
+            self.assertIn(part, said)
         self.assertFalse(job.exists())
         self.assertEqual(self.app.bot_data["awaiting"], {})
         await self.wait(lambda m, f, _: m == "editMessageReplyMarkup" and int(f["message_id"]) == draft["_mid"], mark)
@@ -447,8 +465,9 @@ class Screen(test_storyboard.Storyboard):
     async def test_an_open_chat_question_does_not_take_the_next_message(self):
         draft = await self.draft()
         self.words()
+        mark = len(self.fake.calls)
         self.press(draft, "re:")
-        await self.said("מה לשנות")
+        await self.said("מה לשנות", mark)
         shown = await self.call("open")
         await self.call("apply", version=shown["version"], caption="מהמסך")
         self.assertEqual(self.app.bot_data["awaiting"], {})
