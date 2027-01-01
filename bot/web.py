@@ -118,8 +118,8 @@ def media_allowed(token: str, job_id: str, pass_: str) -> bool:
 
 # ------------------------------------------------------------------------------- the server
 class Server:
-    """actions: an object with the coroutines open, status, apply, publish, unschedule (bot/editing.py), each
-    taking the job id and the request's JSON and returning JSON; they raise Refused to say no."""
+    """actions: an object with the coroutines open, status, apply, publish, unschedule, delete (bot/editing.py),
+    each taking the job id and the request's JSON and returning JSON; they raise Refused to say no."""
 
     def __init__(self, settings, jobs_dir: Path, music_dir: Path, actions):
         self.settings, self.jobs_dir, self.music_dir, self.actions = settings, jobs_dir, music_dir, actions
@@ -130,7 +130,7 @@ class Server:
         app.router.add_get("/health", self._health)
         app.router.add_get(r"/{name:(?:app\.js|app\.css)}", self._static)
         app.router.add_get(r"/fonts/{name:[a-z0-9-]+\.woff2}", self._font)
-        app.router.add_post(r"/api/{action:open|status|apply|publish|unschedule}", self._api)
+        app.router.add_post(r"/api/{action:open|status|apply|publish|unschedule|delete}", self._api)
         app.router.add_get("/m/{job}/{pass}/{name:video|draft|song|still}", self._media)
         self.app = app
 

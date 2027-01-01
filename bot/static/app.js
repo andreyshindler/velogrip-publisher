@@ -279,7 +279,8 @@ const VIEW = {
       }).join("")}</div>`;
   },
   post: () => `<label for="post">הטקסט לאינסטגרם</label><textarea id="post" dir="auto" maxlength="${D.caption_max}">${esc(E.caption)}</textarea>
-    <p class="hint" id="count">${E.caption.length} מתוך ${D.caption_max}</p>`,
+    <p class="hint" id="count">${E.caption.length} מתוך ${D.caption_max}</p>
+    <button class="wide top x" data-delete>מחק את הריל</button>`,
 };
 function room(i) {                        // how far shot i can grow without taking another shot's footage
   const s = E.shots[i], m = meta(s);
@@ -349,7 +350,8 @@ function fail(e) {
   clearTimeout(previewTimer);
   if ($("sheet").open) $("sheet").close();
   $("wait").hidden = false; document.querySelector("main").hidden = true;
-  $("wait").innerHTML = `<p>${esc(e.message)}</p>` + (e.key === "offline" ? `<button class="go" data-act="reload">נסה שוב</button>` : "");
+  $("wait").innerHTML = `<p>${esc(e.message)}</p>` + (e.key === "offline" ? `<button class="go" data-act="reload">נסה שוב</button>`
+    : e.key === "gone" ? `<button data-act="leave">סגור</button>` : "");
 }
 const BACK = ["close", "חזור"];
 
@@ -408,6 +410,16 @@ const ACT = {
   close: () => $("sheet").close(), reload: () => { try { localStorage.removeItem(store); } catch {} location.reload(); },
   leave: () => tg?.close?.(), send, watch: () => { $("sheet").close(); seek(0); start(); },
   now: () => publish(), later: () => $("when").value ? publish($("when").value) : toast("בחר תאריך ושעה"),
+  remove: async () => {
+    $("sheet").querySelectorAll("button").forEach(b => { b.disabled = true; });
+    try {
+      await call("delete", {version: D.version});
+      try { localStorage.removeItem(store); } catch {}
+      tg?.disableClosingConfirmation?.();
+      stop(); song.pause();
+      fail({key: "gone", message: "הריל נמחק."});
+    } catch (e) { fail(e); }
+  },
   unschedule: async () => {
     try { const r = await call("unschedule"); D.status = r.status; D.scheduled = ""; $("sheet").close(); render(); toast("התזמון בוטל"); } catch (e) { fail(e); }
   },
@@ -443,6 +455,12 @@ document.addEventListener("click", e => {
   else if (d.loudest !== undefined) change(() => { E.music.start = "loudest"; });
   else if (d.cover) { const [id, off] = two(d.cover).map(Number), o = layout().find(o => o.s.id === id); change(() => { E.cover = {id, off}; }); stop(); seek(o.a + off); }
   else if (d.here !== undefined) { const o = at(t); change(() => { E.cover = {id: o.s.id, off: Math.round(100 * (t - o.a)) / 100}; }); toast("זו תמונת השער"); }
+  else if (d.delete !== undefined) {
+    stop();
+    ask("למחוק את הריל?", (D.scheduled ? `<p>הוא מתוזמן ל${esc(D.scheduled)}, והפרסום יתבטל.</p>` : "")
+      + (D.status === "review" && D.draft ? "<p>גם הטיוטה הקודמת שלו תימחק, לא רק התכנון החדש.</p>" : "")
+      + "<p>אי אפשר לשחזר אחרי מחיקה.</p>", [["remove", "כן, למחוק"], BACK]);
+  }
   else if (b.id === "undo") { E = past.pop(); keep(); t = Math.min(t, total() - .05); render(); place(); }
   else if (b.id === "play") playing ? stop() : start();
   else if (b.id === "apply") {

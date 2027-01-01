@@ -215,6 +215,13 @@ class Actions:
         await self.app.bot.send_message(state.chat_id, texts.UNSCHEDULED, reply_markup=bot.draft_keyboard(job_id))
         return await self.status(job_id, body)
 
+    async def delete(self, job_id: str, body: dict) -> dict:
+        async with self.applying:                      # not while changes are being saved
+            state, _ = self._editable(job_id, body)
+            await bot.delete_reel(self.app, state)
+        await self.app.bot.send_message(state.chat_id, texts.DELETED)
+        return {"status": "deleted"}
+
 
 # ------------------------------------------------------------------------------- is it connected?
 async def watch(app: Application) -> None:

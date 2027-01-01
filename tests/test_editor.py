@@ -247,7 +247,7 @@ class Screen(test_storyboard.Storyboard):
     async def test_strangers_get_nothing(self):
         await self.draft()
         for auth in ("x", signed(user=7), signed(token="999:other")):
-            for action in ("open", "status", "apply", "publish", "unschedule"):
+            for action in ("open", "status", "apply", "publish", "unschedule", "delete"):
                 await self.call(action, auth=auth, want=401)
         self.assertEqual(self.state()[1]["status"], "draft")
         await self.call("open", job="../../etc", want=404)
@@ -388,6 +388,61 @@ class Screen(test_storyboard.Storyboard):
         done = await self.call("status", job=job)
         self.assertEqual(done["status"], "published")
         self.assertIn("instagram.com", done["link"])
+
+    async def test_delete_from_the_list(self):
+        draft = await self.draft()
+        job, state = self.state()
+        self.press(draft, "re:")                            # an open question about this reel
+        await self.said("מה לשנות")
+        mark = len(self.fake.calls)
+        self.fake.send_text(OWNER, "/edit")
+        self.press(await self.said("איזה ריל לערוך", mark), "rmlist")
+        self.press(await self.said("איזה ריל למחוק", mark), "rm:")
+        sure = await self.said("אי אפשר לשחזר", mark)
+        self.assertTrue(job.exists())                       # nothing is deleted without the second press
+        mark = len(self.fake.calls)
+        self.press(sure, "rmlist")
+        self.press(await self.said("איזה ריל למחוק", mark), "rmback")
+        await self.said("איזה ריל לערוך", mark)
+        self.assertTrue(job.exists())
+        self.press(sure, "rmyes:")
+        await self.said("אין כרגע ריל פתוח", mark)
+        self.assertFalse(job.exists())
+        self.assertEqual(self.app.bot_data["awaiting"], {})
+        await self.wait(lambda m, f, _: m == "editMessageReplyMarkup" and int(f["message_id"]) == draft["_mid"], mark)
+        mark = len(self.fake.calls)
+        self.press(sure, "rmyes:")                          # an old message's button
+        await self.wait(lambda m, f, _: m == "answerCallbackQuery" and "לא קיימת" in f.get("text", ""), mark)
+
+    async def test_a_reel_being_made_is_not_deleted(self):
+        await self.draft()
+        mark = len(self.fake.calls)
+        self.fake.send_text(OWNER, "/edit")
+        self.press(await self.said("איזה ריל לערוך", mark), "rmlist")
+        self.press(await self.said("איזה ריל למחוק", mark), "rm:")
+        sure = await self.said("אי אפשר לשחזר", mark)
+        job, state = self.state()
+        (job / "state.json").write_text(json.dumps({**state, "status": "working"}))
+        mark = len(self.fake.calls)
+        self.press(sure, "rmyes:")
+        await self.wait(lambda m, f, _: m == "answerCallbackQuery" and "עובד על זה" in f.get("text", ""), mark)
+        self.assertTrue(job.exists())
+        await self.call("delete", version="x", want=409)
+
+    async def test_delete_from_the_screen(self):
+        await self.draft()
+        self.words()
+        shown = await self.call("open")
+        job = self.state()[0]
+        await self.call("publish", version=shown["version"], when="2099-01-01T10:00")
+        await self.call("delete", version="old", want=409)
+        self.assertTrue(job.exists())
+        mark = len(self.fake.calls)
+        self.assertEqual((await self.call("delete", version=shown["version"]))["status"], "deleted")
+        await self.said("הטיוטה נמחקה", mark)
+        self.assertFalse(job.exists())
+        self.assertFalse([j for j in self.app.job_queue.get_jobs_by_name(f"publish:{job.name}") if not j.removed])
+        await self.call("open", job=job.name, want=404)
 
     async def test_an_open_chat_question_does_not_take_the_next_message(self):
         draft = await self.draft()

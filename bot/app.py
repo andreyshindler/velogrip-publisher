@@ -1451,12 +1451,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         state.save(jobs_dir)
         await query.message.reply_text(texts.UNSCHEDULED, reply_markup=draft_keyboard(job_id))
     elif action == "del":
-        cancel_schedule(context.application, job_id)
-        awaiting.pop(chat_id, None)
-        Job.open(jobs_dir, job_id).cleanup()
+        await delete_reel(context.application, state)
         await remove_buttons(context.bot, chat_id, query.message.message_id)
-        await remove_buttons(context.bot, chat_id, state.draft_message_id)
-        await remove_buttons(context.bot, chat_id, state.board_message_id)
         await query.message.reply_text(texts.DELETED)
 
 
@@ -2121,14 +2117,71 @@ async def cmd_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not web.live:
         await update.effective_message.reply_text(texts.EDITOR_OFF)
         return
-    board = _newest(_jobs_dir(context), update.effective_chat.id, REVIEW)
-    reels = ([board] if board else []) + open_drafts(_jobs_dir(context))
+    text, keyboard = reel_list(context)
+    await update.effective_message.reply_text(text, reply_markup=keyboard)
+
+
+def reel_list(context, removing: bool = False) -> tuple[str, InlineKeyboardMarkup | None]:
+    """The reels waiting for the owner, as buttons that open the edit screen, or that delete one."""
+    boards = [st for st in all_states(_jobs_dir(context)) if st.status == REVIEW]
+    reels = sorted(boards, key=lambda st: st.created, reverse=True) + open_drafts(_jobs_dir(context))
     if not reels:
-        await update.effective_message.reply_text(texts.EDITOR_NOTHING)
-        return
+        return texts.EDITOR_NOTHING, None
     tz = _bs(context).timezone
-    await update.effective_message.reply_text(texts.EDITOR_WHICH, reply_markup=InlineKeyboardMarkup(
-        [[web.button(st.job_id, draft_label(st, tz))] for st in reels[:8]]))
+    if removing:
+        rows = [[InlineKeyboardButton("🗑️ " + draft_label(st, tz), callback_data=f"rm:{st.job_id}")] for st in reels[:8]]
+        return texts.REMOVE_WHICH, InlineKeyboardMarkup(
+            rows + [[InlineKeyboardButton(texts.BTN_BACK, callback_data="rmback")]])
+    rows = [[web.button(st.job_id, draft_label(st, tz))] for st in reels[:8]]
+    return texts.EDITOR_WHICH, InlineKeyboardMarkup(
+        rows + [[InlineKeyboardButton(texts.BTN_REMOVE_LIST, callback_data="rmlist")]])
+
+
+async def delete_reel(app: Application, state: JobState) -> None:
+    """Delete a reel for good: its files, its schedule, and the buttons and question it has in the chat."""
+    cancel_schedule(app, state.job_id)
+    awaiting = app.bot_data["awaiting"]
+    if awaiting.get(state.chat_id, ("", ""))[1] == state.job_id:
+        awaiting.pop(state.chat_id)
+    Job.open(_jobs_dir(app), state.job_id).cleanup()
+    for message_id in {state.draft_message_id, state.board_message_id}:
+        await remove_buttons(app.bot, state.chat_id, message_id)
+
+
+async def on_remove_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Deleting from /edit: the list, "sure?", and back to the list, all in the same message."""
+    query = update.callback_query
+    action, _, job_id = (query.data or "").partition(":")
+    note = None
+    if job_id:
+        state = JobState.load(_jobs_dir(context), job_id)
+        if state is None:
+            note = texts.GONE
+        elif state.status in (QUEUED, WORKING, PUBLISHING):
+            note = texts.BUSY
+        elif action == "rm":
+            await query.answer()
+            tz = _bs(context).timezone
+            extra = ""
+            if state.status == SCHEDULED and state.scheduled_at:
+                extra = texts.REMOVE_SCHEDULED.format(when=describe(datetime.fromtimestamp(state.scheduled_at, tz), tz))
+            elif state.status == REVIEW and Job.open(_jobs_dir(context), job_id).file("draft.mp4").exists():
+                extra = texts.REMOVE_BOTH
+            await query.edit_message_text(
+                texts.REMOVE_SURE.format(label=draft_label(state, tz), extra=extra),
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton(texts.BTN_REMOVE_YES, callback_data=f"rmyes:{job_id}"),
+                    InlineKeyboardButton(texts.BTN_BACK, callback_data="rmlist")]]))
+            return
+        else:
+            await delete_reel(context.application, state)
+            note = texts.REMOVED
+    await query.answer(note)
+    text, keyboard = reel_list(context, removing=action != "rmback")
+    try:
+        await query.edit_message_text(text, reply_markup=keyboard)
+    except BadRequest as exc:                            # a second press: the message already shows this
+        log.debug("list not redrawn: %s", exc)
 
 
 async def start_editor(app: Application) -> None:
@@ -2213,6 +2266,7 @@ def build_app(settings: BotSettings, ps: pipeline_config.Settings) -> Applicatio
     app.add_handler(CommandHandler("vocab", cmd_vocab))
     app.add_handler(CallbackQueryHandler(on_collect_button, pattern=r"^(mmgo|mmx):"))
     app.add_handler(CallbackQueryHandler(on_loose_button, pattern=r"^fb:"))
+    app.add_handler(CallbackQueryHandler(on_remove_button, pattern=r"^(rm:|rmyes:|rmlist$|rmback$)"))
     app.add_handler(CallbackQueryHandler(on_dictated_button, pattern=r"^vc:"))
     app.add_handler(CallbackQueryHandler(on_plan_button, pattern=r"^(tpl|ord|sb|cov|cvs):"))
     app.add_handler(CommandHandler("pattern", cmd_pattern))
