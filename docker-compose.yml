@@ -30,9 +30,11 @@ x-reels: &reels
     - ./music:/app/music         # music library (library/) and the track for the next reel (next/), via the bot
     - tg-bot-api:/var/lib/telegram-bot-api   # files the local Bot API server downloaded (bigfiles)
   shm_size: 1gb                  # headless Chrome needs more than Docker's 64 MB default
-  # Leave headroom for the other services on the VPS:
-  # cpus: "3"
-  # mem_limit: 6g
+  # The other services on the VPS come first: a reel that takes too much memory fails alone instead of
+  # freezing the whole server (measured peak ~1.1 GB, twice that with a voice message at the same time).
+  mem_limit: ${REELS_MEMORY:-2500m}
+  memswap_limit: ${REELS_MEMORY:-2500m}    # the same number: no swap
+  oom_score_adj: 500                       # if the server itself runs out, stop this first
 
 services:
   # One-off commands: docker compose run --rm reels <doctor|download-models|reel ...>

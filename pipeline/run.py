@@ -22,7 +22,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
 
-from . import compose, config, download, editor, media, render, transcribe
+from . import compose, config, download, editor, media, memory, render, transcribe
 from . import music as music_mod
 from . import plan as plan_mod
 from .jobs import Job, temporary_job
@@ -308,9 +308,10 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
 
     progress("cut")
     inputs, pieces = cut_list(job, meta, plan)
-    duration = media.cut_pieces(inputs, job.file("edit.mp4"), pieces, progress=_within(progress, "cut"))
-    if settings.voice_clean and info.has_audio and plan.original_volume > 0.01:
-        media.clean_voice(job.file("edit.mp4"), speech=any(plan.map_span(w.start, w.end) for w in words))
+    with memory.room(memory.CUT, "the cut"):
+        duration = media.cut_pieces(inputs, job.file("edit.mp4"), pieces, progress=_within(progress, "cut"))
+        if settings.voice_clean and info.has_audio and plan.original_volume > 0.01:
+            media.clean_voice(job.file("edit.mp4"), speech=any(plan.map_span(w.start, w.end) for w in words))
     bed = None
     music_from = 0.0
     if track:
@@ -336,15 +337,17 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
     if overlay:      # Chrome paints only the graphics; ffmpeg lays them on the footage and encodes once
         frames = job.file("overlay")
         try:
-            render.render_overlay(project, frames, settings, lambda f: progress("render", 0.75 * f))
-            final = media.composite(job.file("edit.mp4"), frames, job.file("draft.mp4"), duration=duration,
-                                    footage_volume=plan.original_volume, music=bed,
-                                    progress=lambda f: progress("render", 0.75 + 0.25 * f))
+            with memory.room(memory.RENDER, "the render"):
+                render.render_overlay(project, frames, settings, lambda f: progress("render", 0.75 * f))
+                final = media.composite(job.file("edit.mp4"), frames, job.file("draft.mp4"), duration=duration,
+                                        footage_volume=plan.original_volume, music=bed,
+                                        progress=lambda f: progress("render", 0.75 + 0.25 * f))
         finally:
             shutil.rmtree(frames, ignore_errors=True)
             job.file("edit.mp4").unlink(missing_ok=True)   # every draft cuts afresh; the near-lossless cut is big
     else:
-        render.render(project, job.file("rendered.mp4"), settings, _within(progress, "render"))
+        with memory.room(memory.RENDER, "the render"):
+            render.render(project, job.file("rendered.mp4"), settings, _within(progress, "render"))
         final = media.finalize(job.file("rendered.mp4"), job.file("draft.mp4"))
         job.file("rendered.mp4").unlink(missing_ok=True)
 

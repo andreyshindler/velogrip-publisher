@@ -310,3 +310,9 @@ BTN_DICTATED_EDIT = "🔁 תיקון לסרטון"
 BTN_DICTATED_CAPTION = "✏️ הכיתוב לפוסט"
 # added to the feedback when a re-edit transcribed the sound again
 TRANSCRIPT_REDONE = "(The transcript was made again, better: take caption_lines from it, not from the previous plan.)"
+
+# the server is short of memory (pipeline/memory.py)
+WAITING_MEMORY = "🧠 מחכה שיתפנה זיכרון בשרת…"
+OUT_OF_MEMORY = ("לשרת אין מספיק זיכרון פנוי כרגע. נסה שוב בעוד כמה דקות.\n"
+                 "אם זה חוזר, כדאי להפעיל מחדש את השרת או להגדיל לו את הזיכרון.")
+NEW_OUT_OF_MEMORY = "⚠️ " + OUT_OF_MEMORY + "\n\nהסרטון שמור אצלי. כדי לנסות שוב, בחר תבנית:"

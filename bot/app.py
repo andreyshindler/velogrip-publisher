@@ -30,6 +30,7 @@ from telegram.ext import (Application, ApplicationBuilder, ApplicationHandlerSto
 from pipeline import config as pipeline_config
 from pipeline import download as pipeline_download
 from pipeline import media
+from pipeline import memory
 from pipeline import templates
 from pipeline import music as music_lib
 from pipeline import reference
@@ -342,6 +343,7 @@ async def run_task(app: Application, task: Task) -> None:
     stages = (("transcribe",) if rehear else ()) + _stages(task, preview)
     tracker, progress = _tracked(app, task.chat_id, task.status_message_id, stages)
     redraw = asyncio.create_task(_redraw(app, task.chat_id, task.status_message_id, tracker))
+    memory.on_wait.set(tracker.waiting)
     ps = _ps(app)
     plan_kw = dict(instruction=state.instruction, order=state.order, template=state.template,
                    pattern=prefs.pattern(), plan_only=preview, progress=progress)
@@ -382,6 +384,8 @@ async def run_task(app: Application, task: Task) -> None:
                     try:
                         await asyncio.to_thread(pipeline.retranscribe, job, ps, progress=progress)
                         feedback = f"{feedback}\n{texts.TRANSCRIPT_REDONE}".strip()
+                    except media.MemoryShort:          # say so: the old transcript would look like a fix that failed
+                        raise
                     except Exception:                  # the old transcript still makes a reel
                         log.exception("transcribing %s again failed", task.job_id)
                 result = await asyncio.to_thread(pipeline.draft, job, ps, feedback=feedback, **plan_kw)
@@ -389,6 +393,11 @@ async def run_task(app: Application, task: Task) -> None:
             redraw.cancel()
     except Exception as exc:
         log.exception("pipeline failed for %s", task.job_id)
+        if isinstance(exc, media.MemoryShort):
+            if task.kind == "new":
+                await back_to_choosing(app, task, state, job)
+                return
+            exc = texts.OUT_OF_MEMORY
         await task_failed(app, task, state, job, clip(str(exc), 800))
         return
 
@@ -418,6 +427,23 @@ async def run_task(app: Application, task: Task) -> None:
         job.file("plan_prev.json").unlink(missing_ok=True)
         await remove_buttons(app.bot, state.chat_id, board)
         await send_draft(app, state, result)
+    try:
+        await app.bot.delete_message(task.chat_id, task.status_message_id)
+    except TelegramError:
+        pass
+
+
+async def back_to_choosing(app: Application, task: Task, state: JobState, job: Job) -> None:
+    """No memory for a new reel: the footage stays, and the pattern question is asked again to retry."""
+    sources = task.sources or [task.source]
+    stems = [f"clip_{i}" for i in range(len(sources))] if task.sources else ["source"]
+    kept = []
+    for source, stem in zip(sources, stems):       # the pipeline renamed what it took into the job folder
+        files = [p for p in job.path.glob(f"{stem}.*") if p.suffix not in (".part", ".ytdl", ".json", ".wav")]
+        kept.append(str(files[0]) if files else source)
+    state.status, state.sources = CHOOSING, kept
+    state.save(_jobs_dir(app))
+    await app.bot.send_message(task.chat_id, texts.NEW_OUT_OF_MEMORY, reply_markup=choose_keyboard(state))
     try:
         await app.bot.delete_message(task.chat_id, task.status_message_id)
     except TelegramError:
@@ -659,6 +685,7 @@ async def run_style(app: Application, task: Task) -> None:
     job = Job.open(_jobs_dir(app), task.job_id)
     tracker, progress = _tracked(app, task.chat_id, task.status_message_id, STYLE)
     redraw = asyncio.create_task(_redraw(app, task.chat_id, task.status_message_id, tracker))
+    memory.on_wait.set(tracker.waiting)
     try:
         try:
             ref = await asyncio.to_thread(reference.analyze, job.path, task.source, _ps(app), progress)
@@ -666,7 +693,7 @@ async def run_style(app: Application, task: Task) -> None:
             redraw.cancel()
     except Exception as exc:
         log.exception("style analysis failed for %s", task.job_id)
-        error = clip(str(exc), 700)
+        error = texts.OUT_OF_MEMORY if isinstance(exc, media.MemoryShort) else clip(str(exc), 700)
         if "instagram" in task.source.lower():
             error += texts.STYLE_LOGIN
         await set_status(app.bot, task.chat_id, task.status_message_id, texts.STYLE_FAILED.format(error=error))
@@ -1117,11 +1144,16 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     src = folder / f"{msg.chat_id}_{msg.message_id}.ogg"
     try:
         await fetch_telegram_file(context, voice.file_id, src)
+        loop = asyncio.get_running_loop()
+        memory.on_wait.set(lambda on: asyncio.run_coroutine_threadsafe(
+            set_status(context.bot, msg.chat_id, note.message_id,
+                       texts.WAITING_MEMORY if on else texts.VOICE_LISTENING), loop) and None)
         async with context.bot_data.setdefault("voice_lock", asyncio.Lock()):   # one at a time beside the pipeline
             text = await asyncio.to_thread(transcribe_lib.speech_to_text, src, _ps(context))
     except Exception as exc:
         log.warning("voice message not transcribed: %s", exc)
-        await note.edit_text(texts.VOICE_FAILED.format(error=clip(str(exc), 300)))
+        error = texts.OUT_OF_MEMORY if isinstance(exc, media.MemoryShort) else clip(str(exc), 300)
+        await note.edit_text(texts.VOICE_FAILED.format(error=error))
         return
     finally:
         src.unlink(missing_ok=True)

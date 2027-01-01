@@ -111,6 +111,7 @@ class Tracker:
         self.left: float | None = None       # the time-left estimate on the last redraw
         self.left_at: float | None = None
         self.ticks = 0
+        self.waiting_since: float | None = None   # the pipeline waits for free memory
         self.lock = threading.Lock()
 
     def update(self, stage: str, fraction: float | None = None) -> bool:
@@ -128,6 +129,15 @@ class Tracker:
             if fraction is not None:
                 self.fraction = max(0.0, min(1.0, fraction))
             return new_step
+
+    def waiting(self, on: bool) -> None:
+        """The pipeline started / stopped waiting for memory: the wait does not count as the step's own time."""
+        with self.lock:
+            if on:
+                self.waiting_since = self.now()
+            elif self.waiting_since is not None:
+                self.stage_started += self.now() - self.waiting_since
+                self.waiting_since = None
 
     def durations(self) -> dict[str, float]:
         """Seconds per finished step, the current one counted up to now (call when the job is done)."""
@@ -196,16 +206,16 @@ class Tracker:
         left = self.remaining()
         with self.lock:
             overall = self._glide(target)
-            stage, fraction = self.stage, self.fraction
+            stage, fraction, waiting = self.stage, self.fraction, self.waiting_since is not None
             self.ticks += 1
             face = CLOCKS[self.ticks % len(CLOCKS)]
         if stage is None:
             return texts.QUEUED_FIRST
-        title = texts.STAGES[stage]
-        if fraction is not None and stage in REPORTED:
+        title = texts.WAITING_MEMORY if waiting else texts.STAGES[stage]
+        if not waiting and fraction is not None and stage in REPORTED:
             title += f" {round(fraction * 100)}%"
         step = texts.PROGRESS_STEP.format(face=face, n=self.stages.index(stage) + 1, total=len(self.stages),
                                           elapsed=clock(self.now() - self.started))
-        if left is not None and self.now() - self.started >= 5:
+        if not waiting and left is not None and self.now() - self.started >= 5:
             step += texts.PROGRESS_LEFT.format(left=clock(5 * math.ceil(left / 5)))
         return f"{title}\n{bar(overall)} {math.floor(overall * 100)}%\n{step}"

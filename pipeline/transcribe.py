@@ -10,9 +10,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
 
-from . import vocab
+from . import memory, vocab
 from .config import Settings
-from .media import PipelineError, extract_audio, run
+from .media import MemoryShort, PipelineError, extract_audio, run
 
 log = logging.getLogger(__name__)
 
@@ -87,8 +87,9 @@ def _detect(wavs: list[Path], settings: Settings, extra: list, on_file: Callable
                 guesses[current] = (m.group(1), float(m.group(2)))
         return False
 
-    run([settings.whisper_bin, "-m", settings.detect_model_path, "-l", "auto", "-dl",
-         "-t", settings.whisper_threads, *extra, *wavs], timeout=30 * 60, on_line=read)
+    with memory.room(memory.LANGUAGE, "language detection"):
+        run([settings.whisper_bin, "-m", settings.detect_model_path, "-l", "auto", "-dl",
+             "-t", settings.whisper_threads, *extra, *wavs], timeout=30 * 60, on_line=read)
     return segments, guesses
 
 
@@ -145,6 +146,8 @@ def sentence_languages(wavs: list[Path | None], settings: Settings,
         parts = [part for *_, part in pieces if part is not None]
         guesses = _detect(parts, settings, [], None if progress is None or not parts else
                           lambda n: progress(n / len(parts)))[1] if parts else []
+    except MemoryShort:
+        raise
     except PipelineError as exc:                # transcribing in the main language beats failing
         log.warning("language detection failed: %s", exc)
         return nothing
@@ -288,7 +291,8 @@ def _whisper(wav: Path, settings: Settings, lang: str, hint: str,
             progress(int(m.group(1)) / 100)
         return bool(m)
 
-    run(cmd, timeout=60 * 60, on_line=on_line)
+    with memory.room(memory.SPEECH, "transcription"):
+        run(cmd, timeout=60 * 60, on_line=on_line)
     return parse_whisper_json(out_base.with_suffix(".json"))
 
 

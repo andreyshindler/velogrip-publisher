@@ -334,6 +334,36 @@ class Storyboard(unittest.IsolatedAsyncioTestCase):
             await self.board(mark)                            # still re-plans, with the old transcript
         self.assertEqual(self.drafts[-1]["feedback"], "תקצר")
 
+    async def test_no_memory_for_a_new_reel_keeps_the_footage(self):
+        from pipeline.media import MemoryShort
+
+        def short(job, source, settings, progress=None):
+            Path(source).replace(job.file("source.mp4"))       # the pipeline renames the upload first
+            raise MemoryShort("not enough memory")
+        with mock.patch.object(pipeline_run, "prepare", short):
+            mark = len(self.fake.calls)
+            self.fake.send_video(OWNER, self.clip, caption="ריל")
+            await asyncio.to_thread(self.fake.choose, OWNER, "lesson", mark)
+            again = await self.said("הסרטון שמור אצלי", mark)
+        job, state = self.state()
+        self.assertEqual((state["status"], state["sources"]), ("choosing", [str(job / "source.mp4")]))
+        self.assertTrue((job / "source.mp4").exists())
+        mark = len(self.fake.calls)
+        self.press(again, "tpl:", ":lesson")
+        await self.board(mark)
+
+    async def test_no_memory_for_a_re_edit_keeps_the_draft(self):
+        from pipeline.media import MemoryShort
+        board = await self.new_board()
+        mark = len(self.fake.calls)
+        self.press(board, "sb:", ":ok")
+        video = await self.video(mark)
+        with mock.patch.object(pipeline_run, "draft", side_effect=MemoryShort("killed")):
+            mark = len(self.fake.calls)
+            self.fake.send_text(OWNER, "תקצר", reply_to=video["_mid"])
+            await self.said("אין מספיק זיכרון", mark)
+        self.assertEqual(self.state()[1]["status"], "draft")
+
     async def test_igcheck(self):
         self.fake.send_text(OWNER, "/igcheck")
         await self.said("@velogripmtb")

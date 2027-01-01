@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 from typing import Sequence
 
+from . import memory
 from . import plan as plan_mod
 from . import templates, vocab
 from .config import Settings
@@ -297,8 +298,9 @@ def ask_claude(prompt: str, job_dir: Path, settings: Settings) -> tuple[dict | s
            "--json-schema", json.dumps(PLAN_SCHEMA)]
     if settings.claude_model:
         cmd += ["--model", settings.claude_model]
-    proc = run(cmd, cwd=job_dir, timeout=settings.claude_timeout, input_text=prompt, env=dict(os.environ),
-               check=False)
+    with memory.room(memory.EDITOR, "the editor"):
+        proc = run(cmd, cwd=job_dir, timeout=settings.claude_timeout, input_text=prompt, env=dict(os.environ),
+                   check=False)
     try:
         envelope = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:

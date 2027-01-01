@@ -24,6 +24,10 @@ class PipelineError(RuntimeError):
     pass
 
 
+class MemoryShort(PipelineError):
+    """The server has no memory for a step, or the system killed the step for using too much."""
+
+
 def run(cmd: Sequence[str], *, cwd: Path | None = None, timeout: float | None = None,
         env: dict | None = None, input_text: str | None = None, check: bool = True,
         on_line: Callable[[str], bool | None] | None = None) -> subprocess.CompletedProcess:
@@ -43,6 +47,8 @@ def run(cmd: Sequence[str], *, cwd: Path | None = None, timeout: float | None = 
         raise PipelineError(f"{cmd[0]} is not installed") from exc
     except subprocess.TimeoutExpired as exc:
         raise PipelineError(f"{Path(str(cmd[0])).name} timed out after {timeout:.0f}s") from exc
+    if proc.returncode in (-9, 137):      # we kill only on a timeout (above): this was the system, out of memory
+        raise MemoryShort(f"{Path(str(cmd[0])).name} was killed: out of memory")
     if check and proc.returncode != 0:
         tail = "\n".join((proc.stderr or proc.stdout).strip().splitlines()[-15:])
         raise PipelineError(f"{Path(str(cmd[0])).name} failed (exit {proc.returncode}):\n{tail}")
