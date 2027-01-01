@@ -12,6 +12,7 @@ import hashlib
 import html
 import json
 import logging
+import os
 import re
 import shutil
 import time
@@ -40,7 +41,7 @@ from pipeline import vocab as vocab_lib
 from pipeline.jobs import Job
 from pipeline.publish import IGConfig, PublishError, account, publish_reel
 
-from . import deploy, prefs, texts
+from . import deploy, prefs, texts, web
 from .progress import NEW, PLAN, PLAN_NEW, RENDER, REVISE, STYLE, Timings, Tracker, clock
 from .config import BotSettings, load
 from .state import (CHOOSING, DRAFT, FAILED, PUBLISHING, QUEUED, REVIEW, SCHEDULED, WORKING, JobState,
@@ -82,6 +83,8 @@ class Task:
     music_start: float | str | None = None   # revise: only change where the music starts (s or "loudest")
     sources: list[str] = field(default_factory=list)   # new: several clips for one reel
     captions: list[str] | None = None   # revise: only the caption text, row for row, no new AI plan
+    plan: dict | None = None            # revise: the plan as changed in the edit screen, no new AI plan
+    cover: float | None = None          # revise / render: the cover chosen with it (second of the new draft)
 
     @property
     def music_only(self) -> bool:
@@ -90,7 +93,7 @@ class Task:
     @property
     def quick(self) -> bool:
         """Same edit with one thing changed by the owner: no AI plan, the IG caption is kept."""
-        return self.music_only or self.captions is not None
+        return self.music_only or self.captions is not None or self.plan is not None
 
 
 # ------------------------------------------------------------------------------- helpers
@@ -111,6 +114,11 @@ def draft_keyboard(job_id: str, scheduled: bool = False) -> InlineKeyboardMarkup
               InlineKeyboardButton(texts.BTN_UNSCHEDULE, callback_data=f"unsch:{job_id}")] if scheduled else
              [InlineKeyboardButton(texts.BTN_PUBLISH, callback_data=f"pub:{job_id}"),
               InlineKeyboardButton(texts.BTN_SCHEDULE, callback_data=f"sch:{job_id}")])
+    if web.live:                       # captions, music, cover and post text are all in the edit screen
+        return InlineKeyboardMarkup([
+            [web.button(job_id)], first,
+            [InlineKeyboardButton(texts.BTN_REEDIT_WORDS, callback_data=f"re:{job_id}"),
+             InlineKeyboardButton(texts.BTN_DELETE, callback_data=f"del:{job_id}")]])
     return InlineKeyboardMarkup([
         first,
         [InlineKeyboardButton(texts.BTN_CAPTION, callback_data=f"cap:{job_id}"),
@@ -257,11 +265,11 @@ async def _redraw(app: Application, chat_id: int, message_id: int | None, tracke
             last = text
 
 
-async def enqueue(app: Application, task: Task, reply_to: Message) -> None:
+async def enqueue(app: Application, task: Task, reply_to: Message | None = None) -> None:
     queue: asyncio.Queue = app.bot_data["queue"]
     ahead = queue.qsize() + (1 if app.bot_data.get("busy") else 0)
     text = texts.QUEUED.format(pos=ahead + 1) if ahead else texts.QUEUED_FIRST
-    status = await reply_to.reply_text(text)
+    status = await (reply_to.reply_text(text) if reply_to else app.bot.send_message(task.chat_id, text))
     task.status_message_id = status.message_id
     await queue.put(task)
 
@@ -292,6 +300,14 @@ async def send_draft(app: Application, state: JobState, result: dict) -> None:
     state.draft_message_id = msg.message_id
     state.save(_jobs_dir(app))
     await remove_buttons(app.bot, state.chat_id, old)   # only the newest draft has live buttons
+    start_preview(app, state.job_id)
+
+
+def start_preview(app: Application, job_id: str) -> None:
+    """Get the edit screen's preview video ready while the owner looks at the draft or the shots."""
+    if web.live:
+        from . import editing
+        editing.want_preview(app, job_id)
 
 
 # ------------------------------------------------------------------------------- worker
@@ -338,10 +354,11 @@ async def run_task(app: Application, task: Task) -> None:
     state.save(jobs_dir)
     preview = task.kind in ("new", "revise") and not task.quick and prefs.preview()
     # a re-edit of a reel heard by an older version: transcribe it again, so it gets what is better now
-    rehear = (task.kind == "revise" and not task.quick and task.captions is None and task.music is None
+    rehear = (task.kind == "revise" and not task.quick
               and pipeline.speech_outdated(job))
     stages = (("transcribe",) if rehear else ()) + _stages(task, preview)
     tracker, progress = _tracked(app, task.chat_id, task.status_message_id, stages)
+    app.bot_data["tracker"] = (task.job_id, tracker)          # the edit screen shows it too
     redraw = asyncio.create_task(_redraw(app, task.chat_id, task.status_message_id, tracker))
     memory.on_wait.set(tracker.waiting)
     ps = _ps(app)
@@ -364,6 +381,10 @@ async def run_task(app: Application, task: Task) -> None:
             elif task.kind == "render":              # the shots the owner approved
                 result = await asyncio.to_thread(pipeline.draft, job, ps, instruction=state.instruction,
                                                  plan_override=job.read_json("plan.json"), progress=progress)
+            elif task.plan is not None:              # the owner's own changes from the edit screen
+                _keep_plan(job)
+                result = await asyncio.to_thread(pipeline.draft, job, ps, instruction=state.instruction,
+                                                 plan_override=task.plan, progress=progress)
             elif task.captions is not None:          # same edit, the owner's caption text: no new AI plan
                 plan = pipeline.with_caption_rows(job, ps, task.captions)
                 result = await asyncio.to_thread(pipeline.draft, job, ps, instruction=state.instruction,
@@ -413,6 +434,8 @@ async def run_task(app: Application, task: Task) -> None:
         if not task.quick:                     # a music swap / text fix keeps the caption, also one the owner edited
             state.caption = result.get("caption", "")
         state.status, state.cover = DRAFT, None
+        if task.cover is not None:
+            state.cover = round(min(task.cover, max(0.0, float(result.get("duration") or 0) - 0.1)), 2)
         took = tracker.durations()
         if not task.quick:                     # a music swap / text fix skips the AI plan: not a usual job
             Timings().learn(took)              # the next progress bar is paced by how long this one took
@@ -470,6 +493,13 @@ async def task_failed(app: Application, task: Task, state: JobState, job: Job, e
 
 # ------------------------------------------------------------------------------- storyboard
 def board_keyboard(job_id: str) -> InlineKeyboardMarkup:
+    if web.live:
+        return InlineKeyboardMarkup([
+            [web.button(job_id)],
+            [InlineKeyboardButton(texts.BTN_BOARD_OK, callback_data=f"sb:{job_id}:ok"),
+             InlineKeyboardButton(texts.BTN_BOARD_PLAIN, callback_data=f"sb:{job_id}:fx")],
+            [InlineKeyboardButton(texts.BTN_CANCEL_COLLECT, callback_data=f"sb:{job_id}:x")],
+        ])
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(texts.BTN_BOARD_OK, callback_data=f"sb:{job_id}:ok")],
         [InlineKeyboardButton(texts.BTN_BOARD_ORDER, callback_data=f"sb:{job_id}:ord"),
@@ -552,6 +582,7 @@ async def send_board(app: Application, state: JobState, note: str = "") -> None:
     state.board_message_id = msg.message_id
     fresh.save(jobs_dir)
     await remove_buttons(app.bot, state.chat_id, old)
+    start_preview(app, state.job_id)
 
 
 # ------------------------------------------------------------------------------- choosing the pattern
@@ -765,6 +796,7 @@ async def do_publish(app: Application, job_id: str, *, note: str = "") -> None:
         await app.bot.send_message(state.chat_id, "👇", reply_markup=draft_keyboard(job_id))
         return
     job.cleanup()   # published: nothing to keep
+    app.bot_data.setdefault("published", {})[job_id] = res.get("permalink") or ""    # for the edit screen
     await set_status(app.bot, state.chat_id, status.message_id,
                      texts.PUBLISHED.format(link=res.get("permalink") or "(הלינק לא זמין עדיין)"))
     await remove_buttons(app.bot, state.chat_id, state.draft_message_id)
@@ -2084,6 +2116,40 @@ async def first_reminder(app: Application) -> None:
                 log.warning("reminder state not saved: %s", exc)
 
 
+async def cmd_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """The open reels, each with a button to the edit screen."""
+    if not web.live:
+        await update.effective_message.reply_text(texts.EDITOR_OFF)
+        return
+    board = _newest(_jobs_dir(context), update.effective_chat.id, REVIEW)
+    reels = ([board] if board else []) + open_drafts(_jobs_dir(context))
+    if not reels:
+        await update.effective_message.reply_text(texts.EDITOR_NOTHING)
+        return
+    tz = _bs(context).timezone
+    await update.effective_message.reply_text(texts.EDITOR_WHICH, reply_markup=InlineKeyboardMarkup(
+        [[web.button(st.job_id, draft_label(st, tz))] for st in reels[:8]]))
+
+
+async def start_editor(app: Application) -> None:
+    """The edit screen's web server. The bot works without it, so a failure here is only logged."""
+    web.live = False
+    if not web.url():
+        return
+    from . import editing
+    try:
+        server = web.Server(_bs(app), _jobs_dir(app), _ps(app).music_dir, editing.Actions(app))
+        await server.start(int(os.environ.get("EDITOR_PORT", "8080")))
+    except (OSError, ValueError) as exc:
+        log.error("the edit screen could not start: %s", exc)
+        return
+    app.bot_data["editor"] = server
+
+    async def check(_context) -> None:
+        await editing.watch(app)
+    app.job_queue.run_repeating(check, interval=60, first=1, name="editor-check")
+
+
 async def cmd_reminder(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await pin_reminder(context.application, update.effective_chat.id)
 
@@ -2091,6 +2157,7 @@ async def cmd_reminder(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def post_init(app: Application) -> None:
     app.bot_data.update(queue=asyncio.Queue(), busy=None, awaiting={})
     await app.bot.set_my_commands([("help", "איך זה עובד"), ("status", "מה בעבודה ומה מתוזמן"),
+                                   ("edit", "מסך העריכה של הרילס הפתוחים"),
                                    ("multi", "ריל אחד מכמה סרטונים"),
                                    ("vocab", "מילים שהתמלול למד"),
                                    ("pattern", "התבנית שלך לרילס"),
@@ -2101,6 +2168,7 @@ async def post_init(app: Application) -> None:
                                    ("music", "ספריית המוזיקה"),
                                    ("cancel", "ביטול הפעולה שמחכה לתשובה"),
                                    ("deploy", "עדכון הבוט לגרסה האחרונה"), ("version", "הגרסה שרצה")])
+    await start_editor(app)
     await recover(app)
     await first_reminder(app)
     # a plain asyncio task: Application.stop() would wait forever for an app.create_task() loop
@@ -2114,6 +2182,8 @@ async def post_stop(app: Application) -> None:
     task = app.bot_data.get("worker")
     if task:
         task.cancel()
+    if app.bot_data.get("editor"):
+        await app.bot_data["editor"].stop()
 
 
 def build_app(settings: BotSettings, ps: pipeline_config.Settings) -> Application:
@@ -2149,6 +2219,7 @@ def build_app(settings: BotSettings, ps: pipeline_config.Settings) -> Applicatio
     app.add_handler(CommandHandler("preview", cmd_preview))
     app.add_handler(CommandHandler("igcheck", cmd_igcheck))
     app.add_handler(CommandHandler("reminder", cmd_reminder))
+    app.add_handler(CommandHandler("edit", cmd_edit))
     app.add_handler(MessageHandler(filters.AUDIO | filters.Document.AUDIO, on_audio))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_handler(MessageHandler(filters.VOICE, on_voice))

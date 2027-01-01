@@ -362,14 +362,20 @@ def _check_half_decode(src: Path) -> bool:
 
 
 def cut_pieces(inputs: Sequence[tuple[Path, bool, tuple[int, int] | None]], out: Path, pieces: Sequence[Piece], *,
-               progress: Fraction | None = None) -> float:
+               progress: Fraction | None = None, preview: bool = False) -> float:
     """Cut pieces out of one or more inputs (path, has audio, (width, height)), frame each to
     1080x1920@30, join them in order. A piece from a silent input gets silence. Returns the length.
 
     Every piece is its own small ffmpeg run that seeks straight to its start, then the pieces are joined
     without re-encoding the picture. (One filter graph over all pieces kept the decoded frames of every
     later piece in memory until its turn — gigabytes for a long reel in a new order, and the VPS killed it.)
-    Piece edges are snapped to the 30 fps frame grid of the reel, so picture and sound stay in step."""
+    Piece edges are snapped to the 30 fps frame grid of the reel, so picture and sound stay in step.
+
+    preview: a small 360x640 file with a keyframe every half second, for the edit screen to jump around in;
+    it runs at low priority, because nobody waits for it."""
+    encode = ["-preset", CUT_PRESET, "-crf", CUT_CRF]
+    if preview:
+        encode = ["-preset", "veryfast", "-crf", "28", "-g", "15"]
     if not pieces:
         raise PipelineError("no segments to cut")
     work = out.with_name(out.stem + "_pieces")
@@ -404,7 +410,7 @@ def cut_pieces(inputs: Sequence[tuple[Path, bool, tuple[int, int] | None]], out:
             _, has_audio, size = inputs[pc.input]
             fade = min(0.03, seconds / 4)
             slow = pc.speed != 1.0
-            cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error"]
+            cmd = [*(["nice", "-n", "15"] if preview else []), "ffmpeg", "-nostdin", "-y", "-v", "error"]
             if progress is not None:
                 cmd += ["-progress", "pipe:1", "-nostats"]
             cmd += seek(pc.input, pc.start, slow)
@@ -421,7 +427,8 @@ def cut_pieces(inputs: Sequence[tuple[Path, bool, tuple[int, int] | None]], out:
             timing = ""
             if slow or pc.freeze:       # stop the footage here, so that what follows is the held frame
                 timing = f"trim=duration={pc.end - pc.start:.6f},setpts=(PTS-STARTPTS)/{pc.speed:g},"
-            video = (f"{pin}{timing}{_frame_filter(framing, focus, source=psize)},fps={FPS},setsar=1"
+            video = (f"{pin}{timing}{_frame_filter(framing, focus, source=psize)}"
+                     f"{',scale=360:640' if preview else ''},fps={FPS},setsar=1"
                      f"{transition_filter(pc.transition)},format=yuv420p,tpad=stop_mode=clone:stop=-1[v]")
             audio_in = f"[0:a:{audio_stream(inputs[pc.input][0])}]" if has_audio else "[1:a]"
             effects = "".join([",volume=0" if pc.mute else "", f",atrim=0:{sound:.6f}" if slow or pc.freeze else ""])
@@ -433,7 +440,7 @@ def cut_pieces(inputs: Sequence[tuple[Path, bool, tuple[int, int] | None]], out:
             name = f"p{i:03d}.mov"
             cmd += ["-filter_complex", f"{video};{audio}", "-map", "[v]", "-map", "[a]",
                     "-frames:v", str(frames), "-t", f"{seconds:.6f}",
-                    "-c:v", "libx264", "-preset", CUT_PRESET, "-crf", CUT_CRF, "-pix_fmt", "yuv420p",
+                    "-c:v", "libx264", *encode, "-pix_fmt", "yuv420p",
                     "-video_track_timescale", "15360", "-c:a", "pcm_s16le", work / name]
             report = None if progress is None else (lambda f, d=done, s=seconds: progress(min(1.0, (d + f * s) / total)))
             run(cmd, on_line=ffmpeg_progress(seconds, report), timeout=30 * 60)
@@ -443,8 +450,8 @@ def cut_pieces(inputs: Sequence[tuple[Path, bool, tuple[int, int] | None]], out:
             raise PipelineError("all segments are shorter than a frame")
         (work / "list.txt").write_text("".join(f"file '{n}'\n" for n in names), encoding="utf-8")
         run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", work / "list.txt",
-             "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", out],
-            timeout=30 * 60)
+             "-c:v", "copy", "-c:a", "aac", "-b:a", "96k" if preview else "192k", "-ar", "48000", "-movflags", "+faststart",
+             out], timeout=30 * 60)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return probe(out).duration

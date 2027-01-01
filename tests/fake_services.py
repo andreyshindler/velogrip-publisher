@@ -165,7 +165,8 @@ class FakeServices:
             return method == "sendMessage" and '"sb:' in (fields.get("reply_markup") or "")
         _, (_, fields, _) = self.wait_for(board, timeout=timeout, after=after)
         markup = json.loads(fields["reply_markup"])
-        self.press(user_id, markup["inline_keyboard"][0][0]["callback_data"], fields["_mid"])
+        self.press(user_id, next(b["callback_data"] for row in markup["inline_keyboard"] for b in row
+                                 if b.get("callback_data", "").endswith(":ok")), fields["_mid"])
         return fields["text"]
 
     # ---- assertions ------------------------------------------------------------------------

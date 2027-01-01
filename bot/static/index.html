@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<title>עריכת ריל</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<link rel="stylesheet" href="app.css">
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script src="app.js" defer></script>
+</head>
+<body>
+<main hidden>
+  <header><h1 id="title"></h1><button id="undo">בטל פעולה</button></header>
+  <section id="stage" aria-label="תצוגת הריל">
+    <div class="side"><button id="play" aria-label="נגן או עצור"></button><output id="time"></output></div>
+    <div id="film">
+      <video id="video" playsinline webkit-playsinline preload="auto"></video>
+      <div id="hook" dir="auto"></div><div id="card" dir="auto"></div><div id="cap" dir="auto"></div>
+      <div id="handle"></div><div id="outro"><b></b><span></span></div><p id="note"></p>
+    </div>
+    <div class="side"></div>
+  </section>
+  <div id="strip" aria-label="ציר הזמן"><i id="head"></i></div>
+  <nav id="tabs" role="tablist"></nav>
+  <section id="panel"></section>
+  <footer><button id="apply" class="go"></button><button id="publish">פרסם</button></footer>
+</main>
+<div id="wait" role="status"><p>טוען את הריל…</p></div>
+<dialog id="sheet"></dialog>
+<div id="toast" role="status"></div>
+<audio id="song" preload="metadata"></audio>
+</body>
+</html>

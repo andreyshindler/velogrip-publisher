@@ -22,6 +22,7 @@ x-reels: &reels
     MODELS_DIR: /models
     RUN_DIR: /app/run
     MUSIC_DIR: /app/music
+    EDITOR_URL: ${EDITOR_URL-https://srv1515969.hstgr.cloud/reels/}   # empty = no edit screen
   volumes:
     - ./jobs:/app/jobs           # job folders + jobs/in (drop clips here) + jobs/out (CLI results)
     - ./models:/models           # whisper models (~550 MB), downloaded once
@@ -45,6 +46,8 @@ services:
   bot:
     <<: *reels
     command: ["bot"]
+    ports:
+      - "127.0.0.1:${EDITOR_HOST_PORT:-18787}:8080"   # the edit screen; nginx serves it over HTTPS (deploy/editor.sh)
     restart: unless-stopped
     stop_grace_period: 30s
 
