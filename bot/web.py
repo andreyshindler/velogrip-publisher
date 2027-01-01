@@ -5,6 +5,7 @@ The page itself holds nothing private. Everything else needs proof that the owne
   TELEGRAM_ALLOWED_USER_ID;
 - pictures, sound and video cannot carry a header, so their addresses have a signature of their own, for one job
   and a few hours.
+Apart from the page, /logs gives the bot's log to whoever holds LOGS_TOKEN (bot/logs.py; off without one).
 
 nginx on the VPS serves it over HTTPS (deploy/editor.sh). Until EDITOR_URL really reaches this process, `live` is
 False and the bot keeps its chat buttons. A request that came in through that address proves it (the phone uses the
@@ -34,7 +35,7 @@ from pipeline import music as music_lib
 from pipeline import run as pipeline
 from pipeline.jobs import Job
 
-from . import prefs, texts
+from . import logs, prefs, texts
 
 log = logging.getLogger("bot.web")
 
@@ -128,6 +129,7 @@ class Server:
         app = web.Application(client_max_size=256 * 1024, middlewares=[self._headers])
         app.router.add_get("/", self._page)
         app.router.add_get("/health", self._health)
+        app.router.add_get("/logs", self._logs)
         app.router.add_get(r"/{name:(?:app\.js|app\.css)}", self._static)
         app.router.add_get(r"/fonts/{name:[a-z0-9-]+\.woff2}", self._font)
         app.router.add_post(r"/api/{action:open|status|apply|publish|unschedule|delete}", self._api)
@@ -172,6 +174,17 @@ class Server:
 
     async def _health(self, request):
         return web.json_response({"app": "velogrip-reels", "nonce": NONCE})
+
+    async def _logs(self, request):
+        """?name=bot|deploy&lines=300"""
+        if not logs.enabled():
+            raise web.HTTPNotFound()
+        if not logs.allowed(request.headers.get("X-Logs-Token", "")):
+            raise web.HTTPUnauthorized()
+        name, lines = request.query.get("name", "bot"), request.query.get("lines", "300")
+        if name not in logs.NAMES or not re.fullmatch(r"[0-9]{1,5}", lines):
+            raise web.HTTPBadRequest()
+        return web.Response(text=await asyncio.to_thread(logs.tail, name, int(lines)))
 
     async def _api(self, request):
         scheme, _, raw = request.headers.get("Authorization", "").partition(" ")

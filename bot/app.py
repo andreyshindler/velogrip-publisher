@@ -41,7 +41,7 @@ from pipeline import vocab as vocab_lib
 from pipeline.jobs import Job
 from pipeline.publish import IGConfig, PublishError, account, publish_reel
 
-from . import deploy, prefs, texts, web
+from . import deploy, logs, prefs, texts, web
 from .progress import NEW, PLAN, PLAN_NEW, RENDER, REVISE, STYLE, Timings, Tracker, clock
 from .config import BotSettings, load
 from .state import (CHOOSING, DRAFT, FAILED, PUBLISHING, QUEUED, REVIEW, SCHEDULED, WORKING, JobState,
@@ -2283,10 +2283,16 @@ def build_app(settings: BotSettings, ps: pipeline_config.Settings) -> Applicatio
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.basicConfig(level=logging.INFO, format=logs.FORMAT)
+    logs.keep()
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("apscheduler").setLevel(logging.WARNING)  # deploy-report runs every 5 s
-    settings = load()
-    ps = pipeline_config.load()
-    ps.jobs_dir.mkdir(parents=True, exist_ok=True)
-    build_app(settings, ps).run_polling(allowed_updates=["message", "callback_query", "my_chat_member"], drop_pending_updates=False)
+    try:
+        settings = load()
+        ps = pipeline_config.load()
+        ps.jobs_dir.mkdir(parents=True, exist_ok=True)
+        build_app(settings, ps).run_polling(allowed_updates=["message", "callback_query", "my_chat_member"],
+                                            drop_pending_updates=False)
+    except Exception:
+        log.exception("the bot stopped")                 # in the log file too, for the next one to tell about
+        raise
