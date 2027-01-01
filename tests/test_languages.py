@@ -135,6 +135,47 @@ class Mixed(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in tmp.iterdir()), ["audio.wav"])
 
 
+class Again(unittest.TestCase):
+    """A job transcribed by an older version is transcribed again on a re-edit."""
+
+    def job(self, meta):
+        from pipeline.jobs import Job
+        job = Job.create(Path(tempfile.mkdtemp()))
+        job.write_json("meta.json", meta)
+        for name in ("source.mov", "clip_0.mov", "clip_1.mov"):
+            job.file(name).write_bytes(b"video")
+        return job
+
+    def test_which_jobs(self):
+        from pipeline import run
+        info = {"has_audio": True}
+        self.assertTrue(run.speech_outdated(self.job({"source": "source.mov", "info": info, "language": "he"})))
+        self.assertFalse(run.speech_outdated(self.job({"source": "source.mov", "info": info, "also": []})))
+        self.assertFalse(run.speech_outdated(self.job({"source": "source.mov", "info": info, "speech": 2})))
+        self.assertFalse(run.speech_outdated(self.job({"source": "gone.mov", "info": info})))
+        self.assertFalse(run.speech_outdated(self.job({"source": "source.mov", "info": {"has_audio": False}})))
+        self.assertFalse(run.speech_outdated(self.job(
+            {"source": None, "info": info, "clips": [{"file": "clip_0.mov", "also": ["ru"]}, {"file": "clip_1.mov"}]})))
+
+    def test_transcribed_again_in_place(self):
+        from pipeline import run
+        one = {"duration": 5.0, "width": 1080, "height": 1920, "fps": 30.0, "has_audio": True,
+               "video_codec": "h264", "pix_fmt": "yuv420p", "audio_codec": "aac"}
+        clips = [{"file": "clip_0.mov", "offset": 0.0, "info": one}, {"file": "clip_1.mov", "offset": 5.0, "info": one}]
+        job = self.job({"source": None, "clips": clips, "info": {**one, "duration": 10.0}})
+        said = [[(1.0, 3.0, "he")], [(1.0, 4.0, "ru")]]
+        steps = []
+        with mock.patch.object(run.media, "extract_audio"), mock.patch.object(run.media, "timeline_audio"), \
+                mock.patch.object(run.transcribe, "sentence_languages", return_value=said), \
+                mock.patch.object(run.transcribe, "transcribe_spans", return_value=[Word(6, 7, "привет")]) as heard:
+            run.retranscribe(job, config.load(), progress=lambda stage, f=None: steps.append(stage))
+        self.assertEqual(heard.call_args.args[1], [(0.0, 5.0, "he"), (5.0, 10.0, "ru")])
+        meta = job.read_json("meta.json")
+        self.assertEqual([(c["language"], c["also"]) for c in meta["clips"]], [("he", []), ("ru", [])])
+        self.assertEqual((meta["speech"], meta["words"], set(steps)), (2, 1, {"transcribe"}))
+        self.assertFalse(run.speech_outdated(job))
+
+
 class Around(unittest.TestCase):
     def test_the_editor_is_told_which_clip_is_russian(self):
         self.assertEqual(editor.language_note([{"language": "he"}, {"language": "he"}]), "")

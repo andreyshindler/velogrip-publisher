@@ -59,6 +59,82 @@ def languages(meta: dict) -> list[str]:
     return [c.get("language", "") for c in meta["clips"]] if meta.get("clips") else [meta.get("language", "")]
 
 
+SPEECH_ENGINE = 2        # raised when transcription changes enough to redo it on a re-edit (2: a language per sentence)
+
+
+def _hear(job: Job, settings: config.Settings, src: Path, info: MediaInfo, language: str | None,
+          report: Callable[[float], None]) -> tuple[list, str, list[str]]:
+    """The words of one recording, its main language and the other languages in it."""
+    wav = job.file("audio.wav")
+    media.extract_audio(src, wav)
+    spoken, also = language or settings.language, []
+    spans = [(0.0, info.duration, spoken)]
+    if language is None:                              # sentence by sentence
+        said = transcribe.sentence_languages([wav], settings, _part(report, 0, DETECT_SHARE))[0]
+        spoken = transcribe.base_language(said, settings.language)
+        spans = transcribe.language_spans(info.duration, said, spoken)
+        also = sorted({code for *_, code in spans} - {spoken})
+    words = transcribe.transcribe_spans(wav, spans, settings, _part(report, DETECT_SHARE, 1))
+    wav.unlink(missing_ok=True)
+    return words, spoken, also
+
+
+def _hear_many(job: Job, settings: config.Settings, clips: list[dict], infos: list[MediaInfo], language: str | None,
+               report: Callable[[float], None]) -> list:
+    """The words of several clips on one timeline; notes each clip's languages in `clips`."""
+    wav = job.file("audio.wav")
+    media.timeline_audio([(job.file(c["file"]), i.duration, i.has_audio) for c, i in zip(clips, infos)], wav)
+    said: list = [[] for _ in clips]
+    if language is None:                             # sentence by sentence, in every clip with sound
+        wavs = []
+        for n, (c, i) in enumerate(zip(clips, infos)):
+            wavs.append(job.file(f"speech_{n}.wav") if i.has_audio else None)
+            if i.has_audio:
+                media.extract_audio(job.file(c["file"]), wavs[-1])
+        said = transcribe.sentence_languages(wavs, settings, _part(report, 0, DETECT_SHARE))
+        for part in filter(None, wavs):
+            part.unlink(missing_ok=True)
+    spans = []
+    for c, i, sentences in zip(clips, infos, said):
+        c["language"] = language or transcribe.base_language(sentences, settings.language)
+        if not i.has_audio:
+            continue
+        own = transcribe.language_spans(i.duration, sentences, c["language"])
+        c["also"] = sorted({code for *_, code in own} - {c["language"]})
+        spans += [(c["offset"] + a, c["offset"] + b, code) for a, b, code in own]
+    words = transcribe.transcribe_spans(wav, spans, settings, _part(report, DETECT_SHARE, 1))
+    wav.unlink(missing_ok=True)
+    return words
+
+
+def speech_outdated(job: Job) -> bool:
+    """True when the job was transcribed by an older version and its sound can be transcribed again."""
+    if not job.file("meta.json").exists():
+        return False
+    meta = job.read_json("meta.json")
+    clips = meta.get("clips") or []
+    if meta.get("speech", 0) >= SPEECH_ENGINE or "also" in meta or any("also" in c for c in clips):
+        return False
+    files = [c.get("file") for c in clips] if clips else [meta.get("source")]
+    return (bool(meta.get("info", {}).get("has_audio")) and all(files)
+            and all(job.file(name).exists() for name in files))
+
+
+def retranscribe(job: Job, settings: config.Settings, *, progress: Progress = _noop) -> None:
+    """Transcribe a prepared job again (the footage and the frame grids stay)."""
+    meta = job.read_json("meta.json")
+    progress("transcribe")
+    report = _within(progress, "transcribe")
+    if meta.get("clips"):
+        words = _hear_many(job, settings, meta["clips"], [_info(c) for c in meta["clips"]], None, report)
+    else:
+        words, meta["language"], meta["also"] = _hear(job, settings, job.file(meta["source"]), _info(meta), None,
+                                                      report)
+    meta.update(words=len(words), speech=SPEECH_ENGINE)
+    transcribe.save(words, job.file("transcript.json"))
+    job.write_json("meta.json", meta)
+
+
 def prepare(job: Job, source: str, settings: config.Settings, *, language: str | None = None,
             transcript: Path | None = None, progress: Progress = _noop) -> dict:
     """Download/copy the footage, probe it, transcribe it, make the frame grid. Saved in the job folder."""
@@ -74,24 +150,14 @@ def prepare(job: Job, source: str, settings: config.Settings, *, language: str |
         words = transcribe.load(transcript)
     elif info.has_audio:
         progress("transcribe")
-        media.extract_audio(src, job.file("audio.wav"))
-        report = _within(progress, "transcribe")
-        spans = [(0.0, info.duration, spoken)]
-        if language is None:                          # sentence by sentence
-            said = transcribe.sentence_languages([job.file("audio.wav")], settings,
-                                                 _part(report, 0, DETECT_SHARE))[0]
-            spoken = transcribe.base_language(said, settings.language)
-            spans = transcribe.language_spans(info.duration, said, spoken)
-            also = sorted({code for *_, code in spans} - {spoken})
-        words = transcribe.transcribe_spans(job.file("audio.wav"), spans, settings, _part(report, DETECT_SHARE, 1))
-        job.file("audio.wav").unlink(missing_ok=True)
+        words, spoken, also = _hear(job, settings, src, info, language, _within(progress, "transcribe"))
     else:
         words = []
     transcribe.save(words, job.file("transcript.json"))
 
     progress("frames")
     interval = media.contact_sheet(src, job.file("contact.jpg"), info.duration)
-    meta = {"source": src.name, "info": info.to_dict(), "contact_interval": interval, "language": spoken, "also": also,
+    meta = {"source": src.name, "info": info.to_dict(), "contact_interval": interval, "language": spoken, "also": also, "speech": SPEECH_ENGINE,
             "words": len(words), "prepare_seconds": round(time.monotonic() - t0, 1)}
     job.write_json("meta.json", meta)
     log.info("prepared %s: %.1fs %s, %d words", src.name, info.duration, info.orientation, len(words))
@@ -129,30 +195,7 @@ def prepare_many(job: Job, sources: list[str], settings: config.Settings, *, lan
         c["language"] = language or settings.language
     if any(i.has_audio for i in infos):
         progress("transcribe")
-        media.timeline_audio([(job.file(c["file"]), i.duration, i.has_audio) for c, i in zip(clips, infos)],
-                             job.file("audio.wav"))
-        report = _within(progress, "transcribe")
-        said: list = [[] for _ in clips]
-        if language is None:                         # sentence by sentence, in every clip with sound
-            wavs = []
-            for n, (c, i) in enumerate(zip(clips, infos)):
-                wavs.append(job.file(f"speech_{n}.wav") if i.has_audio else None)
-                if i.has_audio:
-                    media.extract_audio(job.file(c["file"]), wavs[-1])
-            said = transcribe.sentence_languages(wavs, settings, _part(report, 0, DETECT_SHARE))
-            for wav in filter(None, wavs):
-                wav.unlink(missing_ok=True)
-        spans = []
-        for c, i, sentences in zip(clips, infos, said):
-            if language is None:
-                c["language"] = transcribe.base_language(sentences, settings.language)
-            if not i.has_audio:
-                continue
-            own = transcribe.language_spans(i.duration, sentences, c["language"])
-            c["also"] = sorted({code for *_, code in own} - {c["language"]})
-            spans += [(c["offset"] + a, c["offset"] + b, code) for a, b, code in own]
-        words = transcribe.transcribe_spans(job.file("audio.wav"), spans, settings, _part(report, DETECT_SHARE, 1))
-        job.file("audio.wav").unlink(missing_ok=True)
+        words = _hear_many(job, settings, clips, infos, language, _within(progress, "transcribe"))
     else:
         words = []
     transcribe.save(words, job.file("transcript.json"))
@@ -170,7 +213,7 @@ def prepare_many(job: Job, sources: list[str], settings: config.Settings, *, lan
                          has_audio=any(i.has_audio for i in infos), video_codec=first.video_codec,
                          pix_fmt=first.pix_fmt, audio_codec=first.audio_codec)
     meta = {"source": None, "clips": clips, "info": combined.to_dict(),
-            "contact_interval": min(c["interval"] for c in clips),
+            "contact_interval": min(c["interval"] for c in clips), "speech": SPEECH_ENGINE,
             "words": len(words), "prepare_seconds": round(time.monotonic() - t0, 1)}
     job.write_json("meta.json", meta)
     log.info("prepared %d clips, %.1fs together, %d words", len(clips), offset, len(words))

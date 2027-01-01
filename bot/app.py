@@ -336,7 +336,11 @@ async def run_task(app: Application, task: Task) -> None:
     state.status = WORKING
     state.save(jobs_dir)
     preview = task.kind in ("new", "revise") and not task.quick and prefs.preview()
-    tracker, progress = _tracked(app, task.chat_id, task.status_message_id, _stages(task, preview))
+    # a re-edit of a reel heard by an older version: transcribe it again, so it gets what is better now
+    rehear = (task.kind == "revise" and not task.quick and task.captions is None and task.music is None
+              and pipeline.speech_outdated(job))
+    stages = (("transcribe",) if rehear else ()) + _stages(task, preview)
+    tracker, progress = _tracked(app, task.chat_id, task.status_message_id, stages)
     redraw = asyncio.create_task(_redraw(app, task.chat_id, task.status_message_id, tracker))
     ps = _ps(app)
     plan_kw = dict(instruction=state.instruction, order=state.order, template=state.template,
@@ -373,7 +377,14 @@ async def run_task(app: Application, task: Task) -> None:
             else:
                 if preview:
                     _keep_plan(job)
-                result = await asyncio.to_thread(pipeline.draft, job, ps, feedback=task.feedback, **plan_kw)
+                feedback = task.feedback
+                if rehear:
+                    try:
+                        await asyncio.to_thread(pipeline.retranscribe, job, ps, progress=progress)
+                        feedback = f"{feedback}\n{texts.TRANSCRIPT_REDONE}".strip()
+                    except Exception:                  # the old transcript still makes a reel
+                        log.exception("transcribing %s again failed", task.job_id)
+                result = await asyncio.to_thread(pipeline.draft, job, ps, feedback=feedback, **plan_kw)
         finally:
             redraw.cancel()
     except Exception as exc:
@@ -1118,10 +1129,38 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await note.edit_text(texts.VOICE_EMPTY)
         return
     await note.edit_text(texts.VOICE_HEARD.format(text=clip(text, 3500)))
-    await handle_text(context, msg, text)
+    await handle_text(context, msg, text, spoken=True)
 
 
-async def handle_text(context: ContextTypes.DEFAULT_TYPE, msg: Message, text: str) -> None:
+async def on_dictated_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """A voice message while a caption was expected: the caption, or what to change in the reel?"""
+    query = update.callback_query
+    await query.answer()
+    _, choice, job_id = (query.data or "::").split(":", 2)
+    held = context.bot_data.setdefault("dictated", {}).pop(query.message.chat_id, None)
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+    except TelegramError:
+        pass
+    state = JobState.load(_jobs_dir(context), job_id)
+    if state is None:
+        await query.message.reply_text(texts.GONE)
+    elif held is None or held[0] != job_id:
+        await query.message.reply_text(texts.LOOSE_GONE)
+    elif choice == "re":
+        await revise_with(context, state, query.message, held[1])
+    else:
+        await save_caption(context, state, query.message, held[1])
+
+
+async def save_caption(context, state: JobState, msg: Message, caption: str) -> None:
+    state.caption = caption
+    state.save(_jobs_dir(context))
+    await msg.reply_text(texts.CAPTION_SAVED.format(caption=clip(caption, 3500)),
+                         reply_markup=draft_keyboard(state.job_id, state.status == SCHEDULED))
+
+
+async def handle_text(context: ContextTypes.DEFAULT_TYPE, msg: Message, text: str, spoken: bool = False) -> None:
     """What the owner wrote (or said, see on_voice)."""
     jobs_dir = _jobs_dir(context)
     pending = context.bot_data["awaiting"].pop(msg.chat_id, None)
@@ -1133,11 +1172,13 @@ async def handle_text(context: ContextTypes.DEFAULT_TYPE, msg: Message, text: st
         if state is None:
             await msg.reply_text(texts.GONE)
             return
-        if kind == "caption":
-            state.caption = text
-            state.save(jobs_dir)
-            await msg.reply_text(texts.CAPTION_SAVED.format(caption=clip(text, 3500)),
-                                 reply_markup=draft_keyboard(job_id, state.status == SCHEDULED))
+        if kind == "caption" and spoken:       # dictating an Instagram caption is rare, an instruction is not
+            context.bot_data.setdefault("dictated", {})[msg.chat_id] = (job_id, text)
+            await msg.reply_text(texts.VOICE_CAPTION_OR_EDIT, reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton(texts.BTN_DICTATED_EDIT, callback_data=f"vc:re:{job_id}")],
+                [InlineKeyboardButton(texts.BTN_DICTATED_CAPTION, callback_data=f"vc:cap:{job_id}")]]))
+        elif kind == "caption":
+            await save_caption(context, state, msg, text)
         elif kind == "subs":
             rows = [row for row in text.splitlines() if row.strip()]
             try:
@@ -2070,6 +2111,7 @@ def build_app(settings: BotSettings, ps: pipeline_config.Settings) -> Applicatio
     app.add_handler(CommandHandler("vocab", cmd_vocab))
     app.add_handler(CallbackQueryHandler(on_collect_button, pattern=r"^(mmgo|mmx):"))
     app.add_handler(CallbackQueryHandler(on_loose_button, pattern=r"^fb:"))
+    app.add_handler(CallbackQueryHandler(on_dictated_button, pattern=r"^vc:"))
     app.add_handler(CallbackQueryHandler(on_plan_button, pattern=r"^(tpl|ord|sb|cov|cvs):"))
     app.add_handler(CommandHandler("pattern", cmd_pattern))
     app.add_handler(CommandHandler("preview", cmd_preview))

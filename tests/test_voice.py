@@ -43,6 +43,30 @@ class Voice(BotCase):
         await self.said("queued")
         self.assertEqual(self.started[0].feedback, self.heard)
 
+    async def test_voice_while_a_caption_is_expected_asks_what_it_is(self):
+        from bot.state import JobState
+        job = self.make_draft(704, "ריל")
+        self.fake.press(OWNER, f"cap:{job.id}", 704)
+        await self.said("שלח את הכיתוב החדש")
+        self.fake.send_voice(OWNER, self.ogg)
+        await self.said("מה זה היה?")
+        self.assertNotEqual(JobState.load(self.jobs, job.id).caption, self.heard)   # nothing saved yet
+        self.fake.press(OWNER, f"vc:re:{job.id}", 704)
+        await self.said("queued")
+        self.assertEqual((self.started[0].kind, self.started[0].feedback), ("revise", self.heard))
+
+    async def test_a_dictated_caption_is_saved_when_chosen(self):
+        from bot.state import JobState
+        job = self.make_draft(705, "ריל")
+        self.fake.press(OWNER, f"cap:{job.id}", 705)
+        await self.said("שלח את הכיתוב החדש")
+        self.fake.send_voice(OWNER, self.ogg)
+        await self.said("מה זה היה?")
+        self.fake.press(OWNER, f"vc:cap:{job.id}", 705)
+        await self.said("הכיתוב עודכן")
+        self.assertEqual(JobState.load(self.jobs, job.id).caption, self.heard)
+        self.assertEqual(self.started, [])
+
     async def test_voice_with_open_drafts_asks_which(self):
         self.make_draft(702, "ריל קפיצות")
         self.fake.send_voice(OWNER, self.ogg)

@@ -38,7 +38,7 @@ class Storyboard(unittest.IsolatedAsyncioTestCase):
         self.error = None
 
         def fake_prepare(job, source, settings, progress=None):
-            meta = {"source": Path(source).name, "info": INFO}
+            meta = {"source": Path(source).name, "info": INFO, "speech": pipeline_run.SPEECH_ENGINE}
             job.write_json("meta.json", meta)
             job.write_json("transcript.json", [])
             return meta
@@ -313,6 +313,26 @@ class Storyboard(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(pins()), 1)
         self.fake.send_text(OWNER, "/reminder")
         await self.wait(lambda m, f, _: m == "pinChatMessage" and len(pins()) == 2)
+
+    async def test_a_re_edit_of_an_old_reel_transcribes_it_again(self):
+        board = await self.new_board()
+        job = self.state()[0]
+        meta = json.loads((job / "meta.json").read_text())
+        del meta["speech"]                                    # prepared before the update
+        meta["info"] = {**meta["info"], "has_audio": True}
+        (job / "meta.json").write_text(json.dumps(meta))
+        (job / meta["source"]).write_bytes(b"video")
+        with mock.patch.object(pipeline_run, "retranscribe") as again:
+            mark = len(self.fake.calls)
+            self.fake.send_text(OWNER, "תוסיף כתוביות ברוסית")
+            await self.board(mark)
+        self.assertEqual(again.call_count, 1)
+        self.assertIn("transcript was made again", self.drafts[-1]["feedback"])
+        with mock.patch.object(pipeline_run, "retranscribe", side_effect=RuntimeError("no model")):
+            mark = len(self.fake.calls)
+            self.fake.send_text(OWNER, "תקצר")
+            await self.board(mark)                            # still re-plans, with the old transcript
+        self.assertEqual(self.drafts[-1]["feedback"], "תקצר")
 
     async def test_igcheck(self):
         self.fake.send_text(OWNER, "/igcheck")

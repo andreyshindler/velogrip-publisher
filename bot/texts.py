@@ -303,3 +303,10 @@ SPEECH = "🗣️ כתוביות ב{language}"
 SPEECH_CLIPS = "🗣️ כתוביות ב{language} בסרטון {clips}"
 SPEECH_SOME = "🗣️ חלק מהכתוביות ב{language}"
 SPEECH_SOME_CLIPS = "🗣️ חלק מהכתוביות ב{language} בסרטון {clips}"
+
+# a voice message that arrived while the bot was waiting for a new Instagram caption
+VOICE_CAPTION_OR_EDIT = "🎤 חיכיתי לכיתוב לפוסט. מה זה היה?"
+BTN_DICTATED_EDIT = "🔁 תיקון לסרטון"
+BTN_DICTATED_CAPTION = "✏️ הכיתוב לפוסט"
+# added to the feedback when a re-edit transcribed the sound again
+TRANSCRIPT_REDONE = "(The transcript was made again, better: take caption_lines from it, not from the previous plan.)"
