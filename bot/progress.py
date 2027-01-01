@@ -30,11 +30,11 @@ REVISE = ("plan", "cut", "render")
 PLAN_NEW = ("download", "transcribe", "frames", "plan")   # up to the storyboard
 PLAN = ("plan",)
 RENDER = ("cut", "render")                                # after the storyboard was approved
-STYLE = ("download", "transcribe", "frames")   # analysing a reference reel
+STYLE = ("download", "transcribe", "frames", "pattern")   # analysing a reference reel
 
 # Seconds each step takes on a small CPU-only VPS, until real jobs have been timed.
 DEFAULT_SECONDS = {"download": 15.0, "transcribe": 100.0, "frames": 15.0, "plan": 60.0, "cut": 45.0,
-                   "render": 170.0}
+                   "render": 170.0, "pattern": 45.0}
 REPORTED = ("download", "transcribe", "cut", "render")   # steps whose tool reports its own percentage
 LEARN = 0.35          # weight of the newest job in the learned step times
 GLIDE = 1.5           # seconds for the shown percentage to cover ~63% of the gap to the real one

@@ -379,8 +379,11 @@ async def run_task(app: Application, task: Task) -> None:
     redraw = asyncio.create_task(_redraw(app, task.chat_id, task.status_message_id, tracker))
     memory.on_wait.set(tracker.waiting)
     ps = _ps(app)
+    own = state.pattern
+    if state.template == templates.CUSTOM and not own:       # chosen before patterns had names
+        own = (prefs.find_pattern(prefs.FIRST_ID) or {}).get("text", "")
     plan_kw = dict(instruction=state.instruction, order=state.order, template=state.template,
-                   pattern=prefs.pattern(), plan_only=preview, progress=progress)
+                   pattern=own, plan_only=preview, progress=progress)
     try:
         try:
             if task.kind == "new":
@@ -613,7 +616,9 @@ def choose_keyboard(state: JobState) -> InlineKeyboardMarkup:
 
     names = list(templates.TEMPLATES)
     rows = [[button(n) for n in names[i:i + 2]] for i in range(0, len(names) - 1, 2)]   # "free" goes last
-    rows.append([button(templates.CUSTOM), button("free")] if prefs.pattern() else [button("free")])
+    last = [InlineKeyboardButton(f"📌 {p['name']}", callback_data=f"tpl:{state.job_id}:{p['id']}")
+            for p in prefs.patterns()] + [button("free")]
+    rows += [last[i:i + 2] for i in range(0, len(last), 2)]
     if len(state.sources) > 1:
         rows.append([InlineKeyboardButton(("✓ " if state.order == key else "") + name,
                                           callback_data=f"ord:{state.job_id}:{key}")
@@ -671,11 +676,17 @@ async def on_plan_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             job.cleanup()
             await query.edit_message_text(texts.BOARD_CANCELLED)
             return
+        own = None if choice in templates.TEMPLATES else prefs.find_pattern(choice)
+        if own is None and choice not in templates.TEMPLATES:       # deleted since the question was asked
+            await query.message.reply_text(texts.PATTERN_GONE, reply_markup=choose_keyboard(state))
+            return
         take_waiting_music(context, job)
         sources, state.sources = state.sources, []
-        state.template, state.status = choice, QUEUED
+        state.template, state.pattern = (templates.CUSTOM, own["text"]) if own else (choice, "")
+        state.status = QUEUED
         state.save(jobs_dir)
-        await query.edit_message_text(texts.CHOSEN.format(name=texts.TEMPLATE_NAMES.get(choice, choice)))
+        await query.edit_message_text(texts.CHOSEN.format(name=f"📌 {own['name']}" if own
+                                                          else texts.TEMPLATE_NAMES[choice]))
         task = (Task(job_id, chat_id, "new", source=sources[0]) if len(sources) == 1 else
                 Task(job_id, chat_id, "new", sources=sources))
         await enqueue(app, task, query.message)
@@ -733,14 +744,25 @@ async def board_action(context, state: JobState, job: Job, choice: str, query) -
 
 
 async def run_style(app: Application, task: Task) -> None:
-    """Analyse a reference reel and send back its frame sheets, cut rhythm and transcript."""
+    """Analyse a reference reel and send back its frame sheets, cut rhythm and transcript, and a pattern
+    written from them to save."""
     job = Job.open(_jobs_dir(app), task.job_id)
-    tracker, progress = _tracked(app, task.chat_id, task.status_message_id, STYLE, task.job_id)
+    writes = _ps(app).editor == "claude"
+    tracker, progress = _tracked(app, task.chat_id, task.status_message_id, STYLE if writes else STYLE[:-1],
+                                 task.job_id)
+    proposal, problem = None, ""
     redraw = asyncio.create_task(_redraw(app, task.chat_id, task.status_message_id, tracker))
     memory.on_wait.set(tracker.waiting)
     try:
         try:
             ref = await asyncio.to_thread(reference.analyze, job.path, task.source, _ps(app), progress)
+            if writes:
+                progress("pattern")
+                try:
+                    proposal = await asyncio.to_thread(reference.write_pattern, job.path, ref, _ps(app), task.feedback)
+                except Exception as exc:                    # the analysis is still worth sending
+                    log.exception("no pattern from %s", task.job_id)
+                    problem = texts.OUT_OF_MEMORY if isinstance(exc, media.MemoryShort) else clip(str(exc), 500)
         finally:
             redraw.cancel()
     except Exception as exc:
@@ -753,6 +775,12 @@ async def run_style(app: Application, task: Task) -> None:
         return
     try:
         await send_style(app, task.chat_id, ref)
+        if proposal:
+            await propose_pattern(app, task.chat_id, proposal)
+        elif problem:
+            await app.bot.send_message(task.chat_id, texts.PATTERN_NOT_WRITTEN.format(error=problem))
+        log.info("done %s → %s (%s)", task, "pattern proposed" if proposal else "analysis sent, no pattern",
+                 _seconds(tracker.durations()))
         try:
             await app.bot.delete_message(task.chat_id, task.status_message_id)
         except TelegramError:
@@ -787,6 +815,99 @@ async def send_style(app: Application, chat_id: int, ref: reference.Reference) -
         with sheet.open("rb") as fh:   # as a file, not a photo: Telegram would shrink the sheet
             await app.bot.send_document(chat_id, document=fh, filename=f"style_{i}.jpg",
                                         caption=f"🖼️ {i}/{len(ref.sheets)}", read_timeout=120, write_timeout=300)
+
+
+# ------------------------------------------------------------------------------- the owner's patterns
+def _pattern_button(text: str, action: str, pattern_id: str = "") -> InlineKeyboardButton:
+    return InlineKeyboardButton(text, callback_data=f"pt:{action}:{pattern_id}")
+
+
+async def propose_pattern(app: Application, chat_id: int, found: reference.Pattern) -> None:
+    kept = prefs.propose(found.name, found.text)
+    text = texts.PATTERN_PROPOSED.format(name=kept["name"], text=kept["text"])
+    if found.missing:
+        text += texts.PATTERN_MISSING.format(items="\n".join(f"• {clip(m, 150)}" for m in found.missing))
+    await app.bot.send_message(chat_id, text, reply_markup=InlineKeyboardMarkup([
+        [_pattern_button(texts.BTN_PATTERN_SAVE, "save", kept["id"]),
+         _pattern_button(texts.BTN_PATTERN_SAVE_AS, "name", kept["id"])],
+        [_pattern_button(texts.BTN_PATTERN_NO, "no", kept["id"])]]))
+
+
+def pattern_keyboard(pattern_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [_pattern_button(texts.BTN_PATTERN_RENAME, "name", pattern_id),
+         _pattern_button(texts.BTN_PATTERN_TEXT, "text", pattern_id),
+         _pattern_button(texts.BTN_PATTERN_DELETE, "del", pattern_id)],
+        [_pattern_button(texts.BTN_PATTERN_LIST, "list")]])
+
+
+def pattern_list() -> tuple[str, InlineKeyboardMarkup | None]:
+    own = prefs.patterns()
+    if not own:
+        return texts.PATTERN_NONE, None
+    buttons = [_pattern_button(f"📌 {p['name']}", "show", p["id"]) for p in own]
+    return texts.PATTERN_LIST, InlineKeyboardMarkup([buttons[i:i + 2] for i in range(0, len(buttons), 2)])
+
+
+def _keep_pattern(name: str, text: str, pattern_id: str = "") -> tuple[str, InlineKeyboardMarkup | None]:
+    """Save a pattern → what to tell the owner."""
+    saved = prefs.add_pattern(name, text, pattern_id)
+    if saved is None:
+        return texts.PATTERN_FULL.format(n=prefs.MAX_PATTERNS), None
+    prefs.drop_proposed(saved["id"])
+    log.info("pattern %s saved (%d now)", saved["id"], len(prefs.patterns()))
+    return texts.PATTERN_SAVED.format(**saved), pattern_keyboard(saved["id"])
+
+
+async def on_pattern_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """pt:<action>:<id>: a proposed pattern (save, name, no) and the saved ones (list, show, name, text, del)."""
+    query = update.callback_query
+    _, action, pattern_id = ((query.data or "").split(":", 2) + ["", ""])[:3]
+    chat_id, awaiting = query.message.chat_id, context.bot_data["awaiting"]
+    saved, proposed = prefs.find_pattern(pattern_id), prefs.find_proposed(pattern_id)
+    known = {"list": True, "save": proposed, "no": proposed, "name": saved or proposed}.get(action, saved)
+    if not known:
+        await query.answer(texts.PATTERN_GONE, show_alert=True)
+        await remove_buttons(context.bot, chat_id, query.message.message_id)
+        return
+    await query.answer()
+    if action == "save":
+        text, keyboard = _keep_pattern(proposed["name"], proposed["text"], pattern_id)
+        if keyboard is None:                           # full: the proposal keeps its buttons
+            await query.message.reply_text(text)
+        else:
+            await query.edit_message_text(text, reply_markup=keyboard)
+    elif action == "no":
+        prefs.drop_proposed(pattern_id)
+        await query.edit_message_text(texts.PATTERN_REFUSED)
+    elif action == "list":
+        text, keyboard = pattern_list()
+        await query.edit_message_text(text, reply_markup=keyboard)
+    elif action == "show":
+        await query.edit_message_text(texts.PATTERN_SHOW.format(**saved), reply_markup=pattern_keyboard(pattern_id))
+    elif action == "name":
+        awaiting[chat_id] = ("pattern_name", pattern_id)
+        await query.message.reply_text(texts.PATTERN_ASK_NAME.format(n=prefs.NAME_LENGTH))
+    elif action == "text":
+        awaiting[chat_id] = ("pattern_text", pattern_id)
+        await query.message.reply_text(texts.PATTERN_ASK_TEXT)
+        await context.bot.send_message(chat_id, saved["text"])
+    elif action == "del":
+        prefs.drop_pattern(pattern_id)
+        log.info("pattern %s deleted (%d left)", pattern_id, len(prefs.patterns()))
+        await query.edit_message_text(texts.PATTERN_DELETED.format(**saved))
+
+
+async def pattern_answer(msg: Message, kind: str, pattern_id: str, text: str) -> None:
+    """The new name or text the owner was asked for."""
+    proposed = prefs.find_proposed(pattern_id)
+    if kind == "pattern_name" and proposed and not prefs.find_pattern(pattern_id):
+        answer, keyboard = _keep_pattern(text, proposed["text"], pattern_id)
+    else:
+        changed = prefs.change_pattern(pattern_id, **{"name" if kind == "pattern_name" else "text": text})
+        answer, keyboard = ((texts.PATTERN_SAVED.format(**changed), pattern_keyboard(pattern_id)) if changed
+                            else (texts.PATTERN_GONE, None))
+    await msg.reply_text(answer, reply_markup=keyboard)
 
 
 # ------------------------------------------------------------------------------- publishing
@@ -895,19 +1016,14 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 
 async def cmd_pattern(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/pattern <text> saves the owner's own reel pattern, /pattern shows it, /pattern מחק removes it."""
+    """/pattern <text> adds one of the owner's own reel patterns, /pattern lists them (see, change, delete)."""
     msg = update.effective_message
-    rest = (msg.text or "").partition(" ")[2].strip()
-    if rest in ("מחק", "delete"):
-        prefs.save(pattern="")
-        await msg.reply_text(texts.PATTERN_DELETED)
-    elif rest:
-        prefs.save(pattern=rest[:1000])
-        await msg.reply_text(texts.PATTERN_SAVED)
-    elif prefs.pattern():
-        await msg.reply_text(texts.PATTERN_SHOW.format(pattern=prefs.pattern()))
+    _, *rest = (msg.text or "").split(maxsplit=1)
+    if rest and rest[0].strip() not in ("מחק", "delete"):
+        text, keyboard = _keep_pattern(prefs.FIRST_NAME, rest[0])
     else:
-        await msg.reply_text(texts.PATTERN_NONE)
+        text, keyboard = pattern_list()
+    await msg.reply_text(text, reply_markup=keyboard)
 
 
 async def cmd_preview(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -934,12 +1050,15 @@ async def cmd_style(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not link:
         await msg.reply_text(texts.STYLE_NEED_LINK)
         return
-    await enqueue_style(context, msg, link.group(0))
+    await enqueue_style(context, msg, link.group(0), note=(msg.text or "").partition(" ")[2])
 
 
-async def enqueue_style(context: ContextTypes.DEFAULT_TYPE, msg: Message, source: str, job: Job | None = None) -> None:
+async def enqueue_style(context: ContextTypes.DEFAULT_TYPE, msg: Message, source: str, job: Job | None = None,
+                        note: str = "") -> None:
+    """note: what the owner wrote with the reference, i.e. what they like in it."""
+    note = clip(" ".join(URL.sub(" ", STYLE_WORD.sub("", note)).split()), 500)
     job = job or Job.create(_jobs_dir(context))     # no state.json: nothing to approve, swept if left over
-    await enqueue(context.application, Task(job.id, msg.chat_id, "style", source=source), msg)
+    await enqueue(context.application, Task(job.id, msg.chat_id, "style", source=source, feedback=note), msg)
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1006,7 +1125,7 @@ async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await msg.reply_text(texts.DOWNLOAD_FAILED.format(error=exc))
         return
     if style:
-        await enqueue_style(context, msg, str(target), job)
+        await enqueue_style(context, msg, str(target), job, note=msg.caption or "")
         return
     take_next_music(context, job)
     await offer(context.application, job.id, [str(target)], msg)
@@ -1282,6 +1401,9 @@ async def handle_text(context: ContextTypes.DEFAULT_TYPE, msg: Message, text: st
         pending = None                       # not a time: the owner moved on from the cover question
     if pending:
         kind, job_id = pending
+        if kind.startswith("pattern_"):                    # about a pattern, not a reel
+            await pattern_answer(msg, kind, job_id, text)
+            return
         state = JobState.load(jobs_dir, job_id)
         if state is None:
             await msg.reply_text(texts.GONE)
@@ -1406,7 +1528,7 @@ async def handle_text(context: ContextTypes.DEFAULT_TYPE, msg: Message, text: st
         return
     if STYLE_WORD.match(text):
         if link:
-            await enqueue_style(context, msg, link.group(0))
+            await enqueue_style(context, msg, link.group(0), note=text)
         else:
             await msg.reply_text(texts.STYLE_NEED_LINK)
         return
@@ -2268,11 +2390,11 @@ async def post_init(app: Application) -> None:
                                    ("edit", "מסך העריכה של הרילס הפתוחים"),
                                    ("multi", "ריל אחד מכמה סרטונים"),
                                    ("vocab", "מילים שהתמלול למד"),
-                                   ("pattern", "התבנית שלך לרילס"),
+                                   ("pattern", "התבניות שלך לרילס"),
                                    ("preview", "אישור שוטים לפני רינדור: כן/לא"),
                                    ("igcheck", "בדיקת החיבור לאינסטגרם"),
                                    ("reminder", "תזכורת: לשלוח כקובץ"),
-                                   ("style", "ניתוח סגנון של ריל לדוגמה"),
+                                   ("style", "תבנית מריל לדוגמה"),
                                    ("music", "ספריית המוזיקה"),
                                    ("cancel", "ביטול הפעולה שמחכה לתשובה"),
                                    ("deploy", "עדכון הבוט לגרסה האחרונה"), ("version", "הגרסה שרצה")])
@@ -2325,6 +2447,7 @@ def build_app(settings: BotSettings, ps: pipeline_config.Settings) -> Applicatio
     app.add_handler(CallbackQueryHandler(on_dictated_button, pattern=r"^vc:"))
     app.add_handler(CallbackQueryHandler(on_plan_button, pattern=r"^(tpl|ord|sb|cov|cvs):"))
     app.add_handler(CommandHandler("pattern", cmd_pattern))
+    app.add_handler(CallbackQueryHandler(on_pattern_button, pattern=r"^pt:"))
     app.add_handler(CommandHandler("preview", cmd_preview))
     app.add_handler(CommandHandler("igcheck", cmd_igcheck))
     app.add_handler(CommandHandler("reminder", cmd_reminder))

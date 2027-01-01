@@ -239,6 +239,41 @@ class Storyboard(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.drafts[0]["template"], self.drafts[0]["pattern"], self.drafts[0]["instruction"]),
                          ("custom", "קפיצה ואז הסבר", "ריל על פניות"))
 
+    async def test_a_named_pattern_is_kept_with_the_reel(self):
+        from bot import prefs
+        prefs.add_pattern("שלי", "ראשונה")
+        second = prefs.add_pattern("פתיחה חזקה", "שנייה")
+        mark = len(self.fake.calls)
+        self.fake.send_video(OWNER, self.clip)
+        asked = await self.said("איזו תבנית", mark)
+        self.press(asked, "tpl:", second["id"])
+        chosen = await self.said("📌 פתיחה חזקה", mark)
+        self.assertNotIn("reply_markup", chosen)
+        await self.board(mark)
+        prefs.drop_pattern(second["id"])                       # deleted: this reel still knows what it follows
+        mark = len(self.fake.calls)
+        self.fake.send_text(OWNER, "תקצר את ההתחלה")
+        await self.board(mark)
+        self.assertEqual([(d["template"], d["pattern"]) for d in self.drafts], [("custom", "שנייה")] * 2)
+        mark = len(self.fake.calls)
+        self.press(asked, "tpl:", second["id"])                # the old question does nothing any more
+        await self.wait(lambda m, f, _: m == "answerCallbackQuery", mark)
+        self.assertEqual(len(self.drafts), 2)
+
+    async def test_a_pattern_deleted_before_it_was_chosen(self):
+        from bot import prefs
+        own = prefs.add_pattern("זמנית", "x")
+        mark = len(self.fake.calls)
+        self.fake.send_video(OWNER, self.clip)
+        asked = await self.said("איזו תבנית", mark)
+        prefs.drop_pattern(own["id"])
+        self.press(asked, "tpl:", own["id"])
+        again = await self.said("כבר לא קיימת", mark)
+        self.assertNotIn("זמנית", json.dumps(json.loads(again["reply_markup"]), ensure_ascii=False))
+        self.press(again, "tpl:", ":lesson")
+        await self.board(mark)
+        self.assertEqual(self.drafts[0]["template"], "lesson")
+
     async def test_cover_is_published(self):
         board = await self.new_board()
         mark = len(self.fake.calls)

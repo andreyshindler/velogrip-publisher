@@ -25,6 +25,7 @@ class JobState:
     updated: float = field(default_factory=time.time)
     sources: list[str] = field(default_factory=list)   # the footage, while the pattern is being chosen
     template: str = ""                 # pipeline/templates.py
+    pattern: str = ""                  # template "custom": the owner's pattern as it was when chosen
     order: str = "auto"                # auto | sent | editor: may the editor move shots around?
     board_message_id: int | None = None                # the storyboard waiting for approval
     cover: float | None = None         # second of the draft used as the reel's cover picture

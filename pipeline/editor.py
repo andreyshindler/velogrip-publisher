@@ -290,12 +290,15 @@ PLAN_SCHEMA = {
 }
 
 
-def ask_claude(prompt: str, job_dir: Path, settings: Settings) -> tuple[dict | str, dict]:
+def ask_claude(prompt: str, job_dir: Path, settings: Settings, schema: dict = PLAN_SCHEMA,
+               stranger: bool = False) -> tuple[dict | str, dict]:
     """Run Claude Code headless in the job folder with only the Read tool (to look at contact.jpg).
-    Returns (structured plan or reply text, the CLI's JSON envelope)."""
-    cmd = [settings.claude_bin, "-p", "--output-format", "json",
-           "--tools", "Read", "--allowedTools", "Read",
-           "--json-schema", json.dumps(PLAN_SCHEMA)]
+    Returns (structured plan or reply text, the CLI's JSON envelope).
+    stranger: the footage is not the owner's, so its words could try to give orders; then Read is not
+    pre-approved, which leaves it the job folder only (anything outside needs an approval nobody can give)."""
+    cmd = [settings.claude_bin, "-p", "--output-format", "json", "--tools", "Read",
+           *(() if stranger else ("--allowedTools", "Read")),
+           "--json-schema", json.dumps(schema)]
     if settings.claude_model:
         cmd += ["--model", settings.claude_model]
     with memory.room(memory.EDITOR, "the editor"):
