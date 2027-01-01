@@ -74,12 +74,18 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 # whisper.cpp
 COPY --from=whisper /usr/local/bin/whisper-cli /usr/local/bin/whisper-cli
 
+ARG APP_UID=1000
+RUN userdel -r ubuntu 2>/dev/null || true \
+ && groupadd --gid "${APP_UID}" app \
+ && useradd --create-home --uid "${APP_UID}" --gid app --shell /bin/bash app
+
 # HyperFrames + Claude Code CLI (pinned), and the pinned Chrome HyperFrames renders with
 RUN npm install -g --omit=dev --no-fund --no-audit \
       "hyperframes@${HYPERFRAMES_VERSION}" \
       "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
  && npm cache clean --force \
- && hyperframes browser ensure
+ && hyperframes browser ensure \
+ && chown -R app:app "${HYPERFRAMES_CACHE_DIR}"
 
 # The small whisper model that tells which language each sentence is spoken in (Hebrew / Russian)
 RUN mkdir -p /opt/velogrip/models \
@@ -105,11 +111,7 @@ RUN python3 -m venv /opt/venv \
 
 # Unprivileged user (the entrypoint drops to it after fixing volume ownership).
 # APP_UID = `id -u` of the VPS user, so jobs/, models/ and run/ on the host belong to them.
-ARG APP_UID=1000
-RUN userdel -r ubuntu 2>/dev/null || true \
- && groupadd --gid "${APP_UID}" app \
- && useradd --create-home --uid "${APP_UID}" --gid app --shell /bin/bash app \
- && chown -R app:app "${HYPERFRAMES_CACHE_DIR}"
+# (user is created earlier, before HyperFrames)
 
 WORKDIR /app
 COPY pipeline ./pipeline
