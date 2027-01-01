@@ -399,6 +399,43 @@ class Screen(test_storyboard.Storyboard):
         self.assertEqual(self.app.bot_data["awaiting"], {})
 
 
+class Connected(unittest.IsolatedAsyncioTestCase):
+    """On the VPS the container cannot open its own public address, though the phone can."""
+
+    async def test_a_request_through_the_address_connects_it(self):
+        import tempfile
+        from types import SimpleNamespace
+
+        from bot import editing
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for patch in (mock.patch.dict(os.environ, RUN_DIR=tmp.name, EDITOR_URL="https://vps.example/reels/"),
+                      mock.patch.object(web, "reachable", mock.AsyncMock(return_value=False)),
+                      mock.patch.object(web, "live", False), mock.patch.object(web, "_arrived", "")):
+            patch.start()
+            self.addCleanup(patch.stop)
+        settings = SimpleNamespace(token=TOKEN, allowed_users=frozenset({OWNER}))
+        server = web.Server(settings, Path(tmp.name), Path(tmp.name), None)
+        address = f"http://127.0.0.1:{await server.start(0, '127.0.0.1')}/health"
+        self.addAsyncCleanup(server.stop)
+        app = SimpleNamespace(bot_data={"settings": settings}, bot=SimpleNamespace(send_message=mock.AsyncMock()))
+        async with httpx.AsyncClient(trust_env=False) as http:
+            await http.get(address)                                     # from the VPS itself: proves nothing
+            await editing.watch(app)
+            self.assertFalse(web.live)
+            await http.get(address, headers={"Host": "vps.example"})    # as nginx passes it on
+        await editing.watch(app)
+        await editing.watch(app)
+        self.assertTrue(web.live)
+        app.bot.send_message.assert_awaited_once()
+        web.live, web._arrived = False, ""                              # a restart: still connected
+        await editing.watch(app)
+        self.assertTrue(web.live)
+        with mock.patch.dict(os.environ, EDITOR_URL="https://other.example/reels/"):
+            await editing.watch(app)                                    # another address has to prove itself
+            self.assertFalse(web.live)
+
+
 for name in [n for n in dir(test_storyboard.Storyboard) if n.startswith("test_")]:
     setattr(Screen, name, None)                             # those ran in test_storyboard, with the chat buttons
 

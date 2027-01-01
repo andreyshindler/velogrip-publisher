@@ -7,7 +7,9 @@ The page itself holds nothing private. Everything else needs proof that the owne
   and a few hours.
 
 nginx on the VPS serves it over HTTPS (deploy/editor.sh). Until EDITOR_URL really reaches this process, `live` is
-False and the bot keeps its chat buttons.
+False and the bot keeps its chat buttons. A request that came in through that address proves it (the phone uses the
+same way in); asking ourselves (`reachable`) is not enough, because a container often cannot reach its own server's
+public address.
 """
 
 from __future__ import annotations
@@ -22,7 +24,7 @@ import re
 import secrets
 import time
 from pathlib import Path
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlsplit
 
 import httpx
 from aiohttp import web
@@ -32,7 +34,7 @@ from pipeline import music as music_lib
 from pipeline import run as pipeline
 from pipeline.jobs import Job
 
-from . import texts
+from . import prefs, texts
 
 log = logging.getLogger("bot.web")
 
@@ -50,6 +52,7 @@ HEADERS = {
 }
 
 live = False                  # EDITOR_URL was seen to reach this process
+_arrived = ""                 # the EDITOR_URL a request came in through (kept in prefs.json over restarts)
 
 
 def url() -> str:
@@ -59,6 +62,19 @@ def url() -> str:
 
 def button(job_id: str, label: str = "") -> InlineKeyboardButton:
     return InlineKeyboardButton(label or texts.BTN_EDITOR, web_app=WebAppInfo(f"{url()}?job={job_id}"))
+
+
+def arrived(host: str) -> None:
+    """Note a request by its Host header: nginx passes on the site's name, anything on the VPS itself has another."""
+    global _arrived
+    if url() and _arrived != url() and host.lower() == urlsplit(url()).netloc.lower():
+        _arrived = url()
+        if prefs.load().get("editor_seen") != _arrived:
+            prefs.save(editor_seen=_arrived)
+
+
+def was_reached() -> bool:
+    return bool(url()) and prefs.load().get("editor_seen") == url()
 
 
 # ------------------------------------------------------------------------------- who is asking
@@ -131,6 +147,7 @@ class Server:
 
     @web.middleware
     async def _headers(self, request: web.Request, handler):
+        arrived(request.host)
         try:
             response = await handler(request)
         except web.HTTPException as exc:
@@ -239,5 +256,6 @@ async def reachable() -> bool:
         async with httpx.AsyncClient(timeout=10) as client:
             answer = await client.get(url() + "health")
             return answer.status_code == 200 and answer.json().get("nonce") == NONCE
-    except (httpx.HTTPError, ValueError, AttributeError):
+    except (httpx.HTTPError, ValueError, AttributeError) as exc:
+        log.info("the bot cannot open %s from inside the container: %r", url(), exc)
         return False

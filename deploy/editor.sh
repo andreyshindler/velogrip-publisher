@@ -90,7 +90,7 @@ if [ "${1:-}" = "--remove" ]; then
   "$NGINX" -t || { echo "nginx does not accept its config, so it was not reloaded." >&2; exit 1; }
   reload
   rm -f "$SNIPPET"
-  echo "✓ the edit screen is disconnected"
+  echo "✓ the edit screen is disconnected. To get the chat buttons back, put EDITOR_URL= in .env and restart the bot."
   exit 0
 fi
 

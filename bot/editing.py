@@ -219,7 +219,7 @@ class Actions:
 # ------------------------------------------------------------------------------- is it connected?
 async def watch(app: Application) -> None:
     """Turns the edit screen's buttons on once EDITOR_URL reaches the bot, and off when it stops doing so."""
-    now = await web.reachable()
+    now = web.was_reached() or await web.reachable()
     if now != web.live:
         log.info("edit screen %s: %s", "connected" if now else "NOT reachable", web.url())
     web.live = now
