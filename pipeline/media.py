@@ -117,6 +117,7 @@ class MediaInfo:
     video_codec: str
     pix_fmt: str
     audio_codec: str | None
+    audio_stream: int = 0          # which of the file's audio tracks to use (0:a:<n>)
 
     @property
     def orientation(self) -> str:
@@ -137,7 +138,14 @@ def probe(path: Path) -> MediaInfo:
                   and not s.get("disposition", {}).get("attached_pic")), None)
     if video is None:
         raise PipelineError("the file has no video stream")
-    audio = next((s for s in data.get("streams", []) if s.get("codec_type") == "audio"), None)
+    # An iPhone original can carry a spatial-audio track (Apple's APAC) beside the stereo one, even before it;
+    # ffmpeg cannot decode it, so take the first track it can.
+    tracks = [s for s in data.get("streams", []) if s.get("codec_type") == "audio"]
+    audio_stream, audio = next(((n, s) for n, s in enumerate(tracks)
+                                if s.get("codec_name") not in (None, "", "none", "unknown")), (0, None))
+    if tracks and audio is None:
+        log.warning("%s: no audio track that can be decoded (%s)", path,
+                    ", ".join(str(s.get("codec_tag_string")) for s in tracks))
 
     width, height = int(video.get("width", 0)), int(video.get("height", 0))
     rotation = 0
@@ -156,14 +164,23 @@ def probe(path: Path) -> MediaInfo:
         raise PipelineError("could not read the video duration")
     return MediaInfo(duration=duration, width=width, height=height, fps=round(fps, 3),
                      has_audio=audio is not None, video_codec=video.get("codec_name", ""),
-                     pix_fmt=video.get("pix_fmt", ""), audio_codec=audio.get("codec_name") if audio else None)
+                     pix_fmt=video.get("pix_fmt", ""), audio_codec=audio.get("codec_name") if audio else None,
+                     audio_stream=audio_stream)
+
+
+def audio_stream(path: Path) -> int:
+    """The audio track to read from a source file (see probe)."""
+    try:
+        return probe(path).audio_stream
+    except PipelineError:
+        return 0
 
 
 def extract_audio(src: Path, wav: Path) -> None:
     """16 kHz mono PCM, what whisper.cpp expects. When the sound starts a little after the picture (phones
     often do), silence fills the gap, so word times are video times, like the cut's (`first_pts=0`)."""
-    run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", src, "-vn", "-af", "aresample=async=1:first_pts=0",
-         "-ac", "1", "-ar", "16000",
+    run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", src, "-vn", "-map", f"0:a:{audio_stream(src)}",
+         "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-ar", "16000",
          "-c:a", "pcm_s16le", wav])
 
 
@@ -175,7 +192,7 @@ def timeline_audio(clips: Sequence[tuple[Path, float, bool]], wav: Path) -> None
     for i, (src, duration, has_audio) in enumerate(clips):
         if has_audio:
             cmd += ["-i", src]
-            parts.append(f"[{i}:a:0]aresample=16000:async=1:first_pts=0,aformat=channel_layouts=mono,apad,atrim=0:{duration:.3f},"
+            parts.append(f"[{i}:a:{audio_stream(src)}]aresample=16000:async=1:first_pts=0,aformat=channel_layouts=mono,apad,atrim=0:{duration:.3f},"
                          f"asetpts=PTS-STARTPTS[a{i}]")
         else:
             cmd += ["-f", "lavfi", "-t", f"{duration:.3f}", "-i", "anullsrc=channel_layout=mono:sample_rate=16000"]
@@ -400,7 +417,7 @@ def cut_pieces(inputs: Sequence[tuple[Path, bool, tuple[int, int] | None]], out:
                 timing = f"trim=duration={pc.end - pc.start:.6f},setpts=(PTS-STARTPTS)/{pc.speed:g},"
             video = (f"{pin}{timing}{_frame_filter(framing, focus, source=psize)},fps={FPS},setsar=1"
                      f"{transition_filter(pc.transition)},format=yuv420p,tpad=stop_mode=clone:stop=-1[v]")
-            audio_in = "[0:a:0]" if has_audio else "[1:a]"
+            audio_in = f"[0:a:{audio_stream(inputs[pc.input][0])}]" if has_audio else "[1:a]"
             effects = "".join([",volume=0" if pc.mute else "", f",atrim=0:{sound:.6f}" if slow or pc.freeze else ""])
             fades = ([] if i and continues(pieces[i - 1], pc) else [f"afade=t=in:d={fade:.3f}"])
             if not (i + 1 < len(pieces) and continues(pc, pieces[i + 1])):
