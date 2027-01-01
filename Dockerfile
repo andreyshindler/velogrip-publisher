@@ -81,14 +81,15 @@ RUN npm install -g --omit=dev --no-fund --no-audit \
  && npm cache clean --force \
  && hyperframes browser ensure
 
-# Offline assets for compositions: GSAP + Hebrew/Latin font (no CDN at render time)
+# Offline assets for compositions: GSAP + Hebrew/Latin font and Cyrillic (no CDN at render time)
 COPY docker/vendor/package.json /opt/velogrip/vendor-src/package.json
 RUN cd /opt/velogrip/vendor-src \
  && npm install --omit=dev --no-fund --no-audit \
  && mkdir -p "${VELOGRIP_VENDOR_DIR}/fonts" \
  && cp node_modules/gsap/dist/gsap.min.js "${VELOGRIP_VENDOR_DIR}/" \
  && cp node_modules/@fontsource/heebo/files/heebo-hebrew-*-normal.woff2 \
-       node_modules/@fontsource/heebo/files/heebo-latin-*-normal.woff2 "${VELOGRIP_VENDOR_DIR}/fonts/" \
+       node_modules/@fontsource/heebo/files/heebo-latin-*-normal.woff2 \
+       node_modules/@fontsource/rubik/files/rubik-cyrillic-[89]00-normal.woff2 "${VELOGRIP_VENDOR_DIR}/fonts/" \
  && cd / && rm -rf /opt/velogrip/vendor-src /root/.npm
 
 # Python: yt-dlp + pipeline deps

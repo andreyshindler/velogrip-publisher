@@ -185,6 +185,8 @@ def draft_text(state: JobState, result: dict) -> str:
     if result.get("music"):
         part = texts.MUSIC_FROM.format(at=at_time(result["music_from"])) if result.get("music_from", 0) >= 0.5 else ""
         summary = f"{summary}\n{texts.DRAFT_MUSIC.format(name=result['music'], part=part)}".strip()
+    if result.get("speech"):
+        summary = f"{summary}\n{result['speech']}".strip()
     head = texts.DRAFT.format(rev=rev, duration=result.get("duration", 0), made=made,
                               summary=summary, caption="")
     return head + clip(state.caption or "(ריק)", CAPTION_LIMIT - len(head))
@@ -279,6 +281,7 @@ async def send_draft(app: Application, state: JobState, result: dict) -> None:
     path = job.file("draft.mp4")
     if not _bs(app).local_mode:
         path = await asyncio.to_thread(_telegram_copy, path)
+    result = {**result, "speech": speech_note(job, _ps(app).language)}
     with path.open("rb") as fh:
         msg = await app.bot.send_video(
             state.chat_id, video=fh, caption=draft_text(state, result), supports_streaming=True,
@@ -450,7 +453,24 @@ def shot_line(shot: dict) -> str:
         said=f"\"{clip(shot['text'], 90)}\"" if shot.get("text") else texts.SHOT_SILENT)
 
 
-def board_text(plan, shots: list[dict], draft_number: int | None) -> str:
+def speech_note(job: Job, main: str) -> str:
+    """Which clips were heard in another language than the owner's, so a wrong guess is seen at once."""
+    if not job.file("meta.json").exists():
+        return ""
+    meta = job.read_json("meta.json")
+    spoken = pipeline.languages(meta)
+    rows = []
+    for code in sorted({c for c in spoken if c and c != main}):
+        name = texts.SPEECH_NAMES.get(code, code)
+        if meta.get("clips"):
+            numbers = ", ".join(str(n) for n, c in enumerate(spoken, 1) if c == code)
+            rows.append(texts.SPEECH_CLIPS.format(language=name, clips=numbers))
+        else:
+            rows.append(texts.SPEECH.format(language=name))
+    return "\n".join(rows)
+
+
+def board_text(plan, shots: list[dict], draft_number: int | None, speech: str = "") -> str:
     rev = f" (לטיוטה {draft_number})" if draft_number else ""
     count = texts.BOARD_ONE if len(shots) == 1 else texts.BOARD_MANY.format(n=len(shots))
     lines = [texts.BOARD_HEAD.format(rev=rev, duration=plan.duration, count=count)]
@@ -458,6 +478,8 @@ def board_text(plan, shots: list[dict], draft_number: int | None) -> str:
         lines.append(clip(plan.summary, 500))
     if plan.hook:
         lines.append(texts.BOARD_HOOK.format(hook=plan.hook))
+    if speech:
+        lines.append(speech)
     lines.append("")
     lines += [shot_line(shot) for shot in shots]
     if plan.outro:
@@ -479,7 +501,8 @@ async def send_board(app: Application, state: JobState, note: str = "") -> None:
     with image.open("rb") as fh:
         await app.bot.send_photo(state.chat_id, photo=fh, read_timeout=120, write_timeout=300)
     number = state.revisions + 2 if state.draft_message_id else None
-    msg = await app.bot.send_message(state.chat_id, board_text(plan, shots, number),
+    speech = speech_note(job, ps.language)
+    msg = await app.bot.send_message(state.chat_id, board_text(plan, shots, number, speech),
                                      reply_markup=board_keyboard(state.job_id))
     fresh = JobState.load(jobs_dir, state.job_id)    # a button may have been pressed while we were sending
     if fresh is None:

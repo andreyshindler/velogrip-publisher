@@ -21,6 +21,7 @@ log = logging.getLogger(__name__)
 COACHING = ["דגש", "סיבובים", "מבט קדימה", "מיקום גוף", "בלימה", "ונפגש בשבילים"]   # the last: the sign-off
 MAX_WORDS = 15        # learned words in whisper's hint (its prompt is short: ~220 tokens)
 MAX_FIXES = 30        # corrections shown to the editor
+_CYRILLIC = re.compile("[\u0400-\u04ff]")
 _TOKEN = re.compile(r"[\w֐-׿'\"׳״-]+")
 
 
@@ -111,7 +112,8 @@ def whisper_hint(base: str, file: Path | None = None) -> str:
     """whisper's vocabulary hint: the slang (base), the coaching words, the owner's own words."""
     if not base:
         return ""
-    extra = COACHING + [w for w in load(file)["words"][:MAX_WORDS] if w not in COACHING]
+    own = [w for w in load(file)["words"] if not _CYRILLIC.search(w)]    # the hint is for Hebrew speech
+    extra = COACHING + [w for w in own[:MAX_WORDS] if w not in COACHING]
     return base.rstrip(". ") + ", " + ", ".join(extra) + "."
 
 

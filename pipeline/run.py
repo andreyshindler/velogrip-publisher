@@ -44,6 +44,16 @@ def _within(progress: Progress, stage: str) -> Callable[[float], None]:
     return lambda fraction: progress(stage, fraction)
 
 
+def _part(report: Callable[[float], None], start: float, end: float) -> Callable[[float], None]:
+    """A piece of a step's bar."""
+    return lambda fraction: report(start + (end - start) * fraction)
+
+
+def languages(meta: dict) -> list[str]:
+    """The speech language of every clip (a job prepared before this was recorded: none)."""
+    return [c.get("language", "") for c in meta["clips"]] if meta.get("clips") else [meta.get("language", "")]
+
+
 def prepare(job: Job, source: str, settings: config.Settings, *, language: str | None = None,
             transcript: Path | None = None, progress: Progress = _noop) -> dict:
     """Download/copy the footage, probe it, transcribe it, make the frame grid. Saved in the job folder."""
@@ -54,12 +64,16 @@ def prepare(job: Job, source: str, settings: config.Settings, *, language: str |
     if info.duration > 15 * 60:
         raise PipelineError(f"the video is {info.duration / 60:.0f} minutes long; send at most 15 minutes")
 
+    spoken = language or settings.language
     if transcript is not None:                       # tests / re-runs: reuse a transcript
         words = transcribe.load(transcript)
     elif info.has_audio:
         progress("transcribe")
         media.extract_audio(src, job.file("audio.wav"))
-        words = transcribe.transcribe(job.file("audio.wav"), settings, language, _within(progress, "transcribe"))
+        report = _within(progress, "transcribe")
+        if language is None:
+            spoken = transcribe.clip_languages([job.file("audio.wav")], settings, _part(report, 0, DETECT_SHARE))[0]
+        words = transcribe.transcribe(job.file("audio.wav"), settings, spoken, _part(report, DETECT_SHARE, 1))
         job.file("audio.wav").unlink(missing_ok=True)
     else:
         words = []
@@ -67,13 +81,14 @@ def prepare(job: Job, source: str, settings: config.Settings, *, language: str |
 
     progress("frames")
     interval = media.contact_sheet(src, job.file("contact.jpg"), info.duration)
-    meta = {"source": src.name, "info": info.to_dict(), "contact_interval": interval,
+    meta = {"source": src.name, "info": info.to_dict(), "contact_interval": interval, "language": spoken,
             "words": len(words), "prepare_seconds": round(time.monotonic() - t0, 1)}
     job.write_json("meta.json", meta)
     log.info("prepared %s: %.1fs %s, %d words", src.name, info.duration, info.orientation, len(words))
     return meta
 
 
+DETECT_SHARE = 0.3       # of the transcription step's bar: telling the language comes first
 MAX_CLIPS = 10
 SHEET_FRAMES = 36                   # frames over all the contact sheets of a several-clip job
 
@@ -100,11 +115,32 @@ def prepare_many(job: Job, sources: list[str], settings: config.Settings, *, lan
         raise PipelineError(f"the clips are {offset / 60:.0f} minutes together; send at most 15 minutes")
     infos = [_info(c) for c in clips]
 
+    for c in clips:
+        c["language"] = language or settings.language
     if any(i.has_audio for i in infos):
         progress("transcribe")
         media.timeline_audio([(job.file(c["file"]), i.duration, i.has_audio) for c, i in zip(clips, infos)],
                              job.file("audio.wav"))
-        words = transcribe.transcribe(job.file("audio.wav"), settings, language, _within(progress, "transcribe"))
+        report = _within(progress, "transcribe")
+        if language is None:                         # each clip in the language mostly spoken in it
+            wavs = []
+            for n, (c, i) in enumerate(zip(clips, infos)):
+                wavs.append(job.file(f"speech_{n}.wav") if i.has_audio else None)
+                if i.has_audio:
+                    media.extract_audio(job.file(c["file"]), wavs[-1])
+            for c, spoken in zip(clips, transcribe.clip_languages(wavs, settings, _part(report, 0, DETECT_SHARE))):
+                c["language"] = spoken
+            for wav in filter(None, wavs):
+                wav.unlink(missing_ok=True)
+        spoken = [c["language"] for c, i in zip(clips, infos) if i.has_audio]
+        if len(set(spoken)) == 1:
+            words = transcribe.transcribe(job.file("audio.wav"), settings, spoken[0],
+                                          _part(report, DETECT_SHARE, 1))
+        else:
+            heard = [(c, i) for c, i in zip(clips, infos) if i.has_audio]
+            words = transcribe.transcribe_mixed(
+                job.file("audio.wav"), [(c["offset"], c["offset"] + i.duration) for c, i in heard], spoken,
+                settings, _part(report, DETECT_SHARE, 1))
         job.file("audio.wav").unlink(missing_ok=True)
     else:
         words = []
@@ -202,7 +238,8 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
                                 words=words, interval=meta["contact_interval"], max_seconds=max_seconds,
                                 previous=previous if feedback else None, feedback=feedback,
                                 uploaded_music=uploaded is not None, tracks=tracks, clips=clips,
-                                order=resolve_order(order, meta, words), template=template, pattern=pattern)
+                                order=resolve_order(order, meta, words), template=template, pattern=pattern,
+                                language=meta.get("language", ""))
     quiet_effects(plan, words)
     if plan_override is None and previous is not None and plan.music == previous.music and plan.music_start is None:
         plan.music_start = previous.music_start          # a re-edit keeps the chosen part of the same track

@@ -10,6 +10,8 @@ HELP = """🚵 שלום! אני הבוט של VeloGrip לרילס.
 2️⃣ אני מראה את תכנון השוטים (תמונות ממוספרות): ✅ לרנדר, 🔢 לשנות סדר או להסיר, או לכתוב תיקון
 3️⃣ מגיעה טיוטה עם כפתורים: ✅ פרסם · 🕒 תזמן · ✏️ כיתוב · 🔁 ערוך שוב · 🎵 מוזיקה · 📝 כתוביות · 🖼️ תמונת שער · 🗑️ מחק
 
+🗣️ כתוביות: כל סרטון בשפה שמדברים בו רוב הזמן, עברית או רוסית.
+
 🔢 הסדר: כשמדברים, הסרטון נשאר בסדר שצילמת ושלחת. בכמה סרטונים אפשר לבחור "העורך מחליט".
 
 🎤 אפשר גם לדבר במקום לכתוב: הודעה קולית עובדת כמו הודעת טקסט (תיקון לטיוטה, תשובה לשאלה של הבוט, הוראה בכמה סרטונים). אני מראה מה שמעתי ואז ממשיך.
@@ -294,3 +296,8 @@ IG_FAILED = "❌ החיבור לאינסטגרם לא עובד:\n{error}"
 # pinned at the top of the chat. One line, so the pin bar shows all of it; the marks keep the arrow pointing
 # the right way between the two English words.
 UPLOAD_REMINDER = "📎 להעלאה: File\u200f ← \u200fSelect from Gallery"
+
+# which clips got captions in another language than Hebrew
+SPEECH_NAMES = {"ru": "רוסית", "en": "אנגלית"}
+SPEECH = "🗣️ כתוביות ב{language}"
+SPEECH_CLIPS = "🗣️ כתוביות ב{language} בסרטון {clips}"

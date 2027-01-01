@@ -27,7 +27,7 @@ MIN_WORD = 0.08       # shortest time a word is highlighted
 
 _NIQQUD = re.compile(r"[֑-ׇ]")
 _PUNCT = re.compile(r"[^\w]", re.UNICODE)
-_FINAL = str.maketrans("ךםןףץ", "כמנפצ")
+_FINAL = str.maketrans("ךםןףץё", "כמנפצе")   # Hebrew final letters; Russian ё is often written е
 
 
 def normalize(token: str) -> str:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import wave
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
@@ -20,6 +21,8 @@ MAX_WORD_SECONDS = 2.5  # a "word" longer than this is whisper filling noise, no
 HALLUCINATIONS = {
     "תודה רבה", "תודה", "תודה שצפיתם", "תודה על הצפייה", "תודה רבה שצפיתם", "כתוביות", "תרגום",
     "thank you", "thanks for watching", "thank you for watching", "you", "bye", "music",
+    "спасибо", "спасибо за просмотр", "спасибо за внимание", "продолжение следует", "субтитры сделал dimatorzok",
+    "субтитры создавал dimatorzok", "редактор субтитров асемкин корректор аегорова",
 }
 
 
@@ -44,6 +47,101 @@ def dtw_preset(model: str) -> str | None:
     name = Path(model).name.removeprefix("ggml-").removesuffix(".bin")
     name = re.sub(r"-q\d+_\d+$|-q\d+$|-f16$|-f32$", "", name).replace("-", ".")
     return name if name in DTW_PRESETS else None
+
+
+# whisper sometimes hears Russian as one of its neighbours
+LANGUAGE_FAMILY = {"ru": {"ru", "uk", "be"}}
+MIN_LANGUAGE_P = 0.5
+_DETECT_FILE = re.compile(r"main: processing '(.+?)' \(")
+_DETECTED = re.compile(r"auto-detected language: (\w+) \(p = ([\d.]+)\)")
+SPLIT_GAP = 1.0          # seconds of silence between clips transcribed together
+
+
+def detect_languages(wavs: list[Path], settings: Settings,
+                     progress: Callable[[float], None] | None = None) -> list[tuple[str, float] | None]:
+    """whisper's guess (language, probability) for each recording, listening to its speech only (VAD), so
+    it goes by what is mostly said and not by wind or by the first words. None = no speech found.
+    One run for all the files: the model is loaded once."""
+    lines: list[str] = []
+
+    def keep(line: str) -> bool:
+        lines.append(line)
+        if progress is not None and (m := _DETECT_FILE.search(line)):
+            done = [str(w) for w in wavs].index(m.group(1)) if m.group(1) in map(str, wavs) else 0
+            progress(done / len(wavs))
+        return False
+
+    run([settings.whisper_bin, "-m", settings.whisper_model_path, "-l", "auto", "-dl",
+         "-t", settings.whisper_threads, "--vad", "-vm", settings.vad_model_path, *wavs],
+        timeout=30 * 60, on_line=keep)
+    found: dict[str, tuple[str, float]] = {}
+    current = ""
+    for line in lines:
+        if m := _DETECT_FILE.search(line):
+            current = m.group(1)
+        elif (m := _DETECTED.search(line)) and current:
+            found[current] = (m.group(1), float(m.group(2)))
+    return [found.get(str(w)) for w in wavs]
+
+
+def clip_languages(wavs: list[Path | None], settings: Settings,
+                   progress: Callable[[float], None] | None = None) -> list[str]:
+    """The language to transcribe and caption each recording in: the alternative language (Russian) when
+    that is what is mostly spoken in it, else the main one. None = a clip without sound."""
+    main, alt = settings.language, settings.alt_language
+    languages = [main] * len(wavs)
+    heard = [(i, w) for i, w in enumerate(wavs) if w is not None]
+    if not alt or alt == main or main == "auto" or not heard:
+        return languages
+    if not settings.vad_model_path.exists():
+        log.warning("no VAD model (%s): not telling %s from %s", settings.vad_model_path, main, alt)
+        return languages
+    try:
+        found = detect_languages([w for _, w in heard], settings, progress)
+    except PipelineError as exc:                # transcribing in the main language beats failing
+        log.warning("language detection failed: %s", exc)
+        return languages
+    for (i, _), guess in zip(heard, found):
+        if guess and guess[0] in LANGUAGE_FAMILY.get(alt, {alt}) and guess[1] >= MIN_LANGUAGE_P:
+            languages[i] = alt
+        log.info("speech %d: %s → %s", i + 1, guess, languages[i])
+    return languages
+
+
+def transcribe_mixed(wav: Path, spans: list[tuple[float, float]], languages: list[str], settings: Settings,
+                     progress: Callable[[float], None] | None = None) -> list[Word]:
+    """One timeline of clips (start, end in seconds) spoken in different languages: the clips of each
+    language are transcribed together, and the words put back at their timeline times."""
+    with wave.open(str(wav), "rb") as fh:
+        params, rate, width = fh.getparams(), fh.getframerate(), fh.getsampwidth() * fh.getnchannels()
+        pcm = fh.readframes(fh.getnframes())
+    words: list[Word] = []
+    total, done = sum(b - a for a, b in spans) or 1.0, 0.0
+    for lang in sorted(set(languages)):
+        part = wav.with_name(f"{wav.stem}_{lang}.wav")
+        mine = [span for span, l in zip(spans, languages) if l == lang]
+        share = sum(b - a for a, b in mine) / total
+        places, data, at = [], [], 0.0          # (where it starts in the part, its timeline span)
+        for a, b in mine:
+            chunk = pcm[round(a * rate) * width:round(b * rate) * width]
+            places.append((at, a, b))
+            data += [chunk, bytes(round(SPLIT_GAP * rate) * width)]
+            at += len(chunk) / width / rate + SPLIT_GAP
+        with wave.open(str(part), "wb") as fh:
+            fh.setparams(params)
+            fh.writeframes(b"".join(data))
+        try:
+            report = None if progress is None else (lambda f, done=done, share=share: progress(done + f * share))
+            for w in transcribe(part, settings, lang, report):
+                at, a, b = next((p for p in reversed(places) if p[0] <= w.start + 0.05), places[0])
+                start = min(max(w.start - at + a, a), b - 0.05)
+                words.append(Word(start=round(start, 3), end=round(min(max(w.end - at + a, start + 0.05), b), 3),
+                                  text=w.text, p=w.p))
+        finally:
+            part.unlink(missing_ok=True)
+            part.with_suffix(".json").unlink(missing_ok=True)
+        done += share
+    return sorted(words, key=lambda w: w.start)
 
 
 def transcribe(wav: Path, settings: Settings, language: str | None = None,

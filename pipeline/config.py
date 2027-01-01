@@ -43,6 +43,7 @@ class Settings:
     whisper_vad: bool
     whisper_prompt: str   # vocabulary hint for Hebrew clips ("" = none)
     language: str
+    alt_language: str     # a second language the owner's clips are spoken in ("" = only `language`)
     editor: str  # "claude" or "auto" (no LLM, heuristic plan)
     claude_bin: str
     claude_model: str
@@ -83,6 +84,7 @@ def load() -> Settings:
         # Without this hint whisper drops the rider's exclamations ("איי איי איי") and hears "סעמק" as "שמר"
         whisper_prompt=_whisper_prompt(),
         language=_env("REEL_LANGUAGE", "he"),
+        alt_language=_env("REEL_ALT_LANGUAGE", "ru").lower().replace("off", ""),
         editor=_env("REEL_EDITOR", "claude"),
         claude_bin=_env("CLAUDE_BIN", "claude"),
         claude_model=_env("CLAUDE_MODEL", ""),

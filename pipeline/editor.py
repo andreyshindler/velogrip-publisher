@@ -45,7 +45,7 @@ BRIEF = """You are the video editor for VeloGrip, a mountain-bike riding instruc
 - duration {duration:.1f}s, {width}x{height} ({orientation}), audio: {audio}
 - `contact.jpg` in the current folder: a grid of frames every {interval:g}s, each labelled with its \
 timestamp (H:MM:SS.mmm). Open it with the Read tool before deciding anything.
-- Transcript (source timestamps; Hebrew speech recognition makes mistakes, fix them from context):
+- Transcript (source timestamps; speech recognition makes mistakes, fix them from context):
 {transcript}
 
 ## Rules
@@ -132,7 +132,7 @@ this brief and in your reply (segments, caption_lines, transcript) is timeline t
 {clip_lines}
 - Every clip has its own frame grid (frames labelled "C<n> H:MM:SS.mmm" in timeline time). Open ALL of \
 them with the Read tool before deciding anything.
-- Transcript (timeline timestamps; Hebrew speech recognition makes mistakes, fix them from context):
+- Transcript (timeline timestamps; speech recognition makes mistakes, fix them from context):
 {transcript}
 """
 
@@ -189,14 +189,32 @@ learning → the move → the result or reaction), and end on a strong moment. N
 stops making sense (a greeting comes before anything that says "again")."""
 
 
+LANGUAGE_NAMES = {"he": "Hebrew", "ru": "Russian", "en": "English"}
+
+
+def language_note(clips: list[dict] | None, language: str = "", main: str = "he") -> str:
+    """When some of the speech is not Hebrew: which clip is in what, and what stays Hebrew."""
+    spoken = [c.get("language") or main for c in clips] if clips else [language or main]
+    if all(code == main for code in spoken):
+        return ""
+    names = [LANGUAGE_NAMES.get(code, code) for code in spoken]
+    lines = [f"- clip {n}: {name}" for n, name in enumerate(names, 1)] if clips else [f"- the clip: {names[0]}"]
+    return "\n".join(["", "## Spoken language", *lines,
+                      "`caption_lines` are written in the language spoken in that clip, in its own script (Russian "
+                      "in Cyrillic letters): never translate them and never write Russian speech in Hebrew letters. "
+                      "A few words of the other language inside a clip stay as the transcript has them. Everything "
+                      "else you write (hook, card, ig_caption, summary) is in Hebrew, whatever the speech is.", ""])
+
+
 def build_prompt(*, instruction: str, info: MediaInfo, words: list[Word], interval: float,
                  max_seconds: float, previous: EditPlan | None = None, feedback: str = "",
                  uploaded_music: bool = False, tracks: list[str] | None = None,
                  clips: list[dict] | None = None, order: str = "sent", template: str = "",
-                 pattern: str = "") -> str:
+                 pattern: str = "", language: str = "") -> str:
     order_rule = ORDER_EDITOR if order == "editor" else ORDER_SENT
     chosen = templates.brief(template, pattern)
     chosen = f"\n## The pattern the owner chose\n{chosen}\n" if chosen else ""
+    chosen = language_note(clips, language) + chosen
     revision = ""
     if previous is not None:
         revision = REVISION.format(previous=json.dumps(previous.to_dict(), ensure_ascii=False),
@@ -295,7 +313,7 @@ def make_plan(*, job_dir: Path, settings: Settings, instruction: str, info: Medi
               interval: float, max_seconds: float, previous: EditPlan | None = None,
               feedback: str = "", uploaded_music: bool = False, tracks: list[str] | None = None,
               clips: list[dict] | None = None, order: str = "sent", template: str = "",
-              pattern: str = "") -> EditPlan:
+              pattern: str = "", language: str = "") -> EditPlan:
     cuts = [c["offset"] for c in clips or []][1:]
     if settings.editor != "claude":
         target = previous.duration if previous else min(max_seconds, 30.0)
@@ -314,7 +332,7 @@ def make_plan(*, job_dir: Path, settings: Settings, instruction: str, info: Medi
     prompt = build_prompt(instruction=instruction, info=info, words=words, interval=interval,
                           max_seconds=max_seconds, previous=previous, feedback=feedback,
                           uploaded_music=uploaded_music, tracks=tracks, clips=clips, order=order,
-                          template=template, pattern=pattern)
+                          template=template, pattern=pattern, language=language)
     note = vocab.editor_note()
     if note:
         prompt += "\n\n" + note
