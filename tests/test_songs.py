@@ -60,6 +60,7 @@ class Songs(ReelCase):
         await self.said("עכשיו בחר תבנית")
         mark = len(self.fake.calls)
         self.press(asked, "tpl:", ":action")
+        await self.said('מתכנן את השוטים לפי "Flow"', mark)
         board = await self.board(mark)
         self.assertIn("🎵 מוזיקה: Flow", board["text"])                   # also when the editor forgot it
         self.assertEqual(self.plan()["music"], "uploaded")
@@ -159,6 +160,7 @@ class Songs(ReelCase):
         (self.music / "library" / "Ride.mp3").write_bytes(b"ID3 ride")
         self.extra = {"song_idea": IDEA}
         await self.new_board()
+        await self.said("ואז תבחר שיר")
         idea = await self.said("מה מתאים לסרטון הזה: קצבי, תופים ברורים")
         like = next(b for b in self.buttons(idea) if "Pixabay" in b["text"])
         self.assertEqual(like["url"], "https://pixabay.com/music/search/energetic%20drums/")

@@ -790,10 +790,14 @@ async def on_plan_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         state.template, state.pattern = (templates.CUSTOM, own["text"]) if own else (choice, "")
         state.status = QUEUED
         state.save(jobs_dir)
+        after = ""
+        if prefs.preview():
+            after = (texts.CHOSEN_NEXT if pipeline.uploaded_music(job) is None else
+                     texts.CHOSEN_NEXT_SONG.format(name=pipeline.upload_name(job)))
         await query.edit_message_text(texts.CHOSEN.format(name=f"📌 {own['name']}" if own
                                                           else texts.TEMPLATE_NAMES[choice])
                                       + (texts.CHOSEN_SILENT if state.silent else "")
-                                      + (texts.SILENT_REMEMBERED if remember else ""))
+                                      + (texts.SILENT_REMEMBERED if remember else "") + after)
         task = (Task(job_id, chat_id, "new", source=sources[0]) if len(sources) == 1 else
                 Task(job_id, chat_id, "new", sources=sources))
         await enqueue(app, task, query.message)
