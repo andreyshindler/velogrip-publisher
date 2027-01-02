@@ -655,15 +655,19 @@ def choose_keyboard(state: JobState, has_song: bool) -> InlineKeyboardMarkup:
 
     names = list(templates.TEMPLATES)
     rows = [[button(n) for n in names[i:i + 2]] for i in range(0, len(names) - 1, 2)]   # "free" goes last
-    last = [InlineKeyboardButton(f"📌 {p['name']}", callback_data=f"tpl:{state.job_id}:{p['id']}")
+    last = [InlineKeyboardButton(pattern_label(p), callback_data=f"tpl:{state.job_id}:{p['id']}")
             for p in prefs.patterns()] + [button("free")]
     rows += [last[i:i + 2] for i in range(0, len(last), 2)]
     if len(state.sources) > 1:
         rows.append([InlineKeyboardButton(("✓ " if state.order == key else "") + name,
                                           callback_data=f"ord:{state.job_id}:{key}")
                      for key, name in texts.ORDER_NAMES.items()])
-    rows.append([InlineKeyboardButton(("✓ " if state.silent else "") + texts.BTN_SILENT,
-                                      callback_data=f"sil:{state.job_id}:{0 if state.silent else 1}")])
+    choices = [(True, texts.BTN_SILENT)]
+    if any(p.get("silent") for p in prefs.patterns()):       # then "with speech" is a choice too
+        choices = [(True, texts.BTN_SILENT_SHORT), (False, texts.BTN_SPEECH)]
+    rows.append([InlineKeyboardButton(("✓ " if state.silent is value else "") + name,
+                                      callback_data=f"sil:{state.job_id}:{'-' if state.silent is value else int(value)}")
+                 for value, name in choices])
     if has_song:
         rows.append([part_button(state.job_id)])
     rows.append([InlineKeyboardButton(texts.BTN_CANCEL_COLLECT, callback_data=f"tpl:{state.job_id}:cancel")])
@@ -715,8 +719,9 @@ async def on_plan_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             state.save(jobs_dir)
             await query.edit_message_reply_markup(reply_markup=choose_keyboard(state, has_own_song(jobs_dir, job_id)))
     elif action == "sil":
-        if state.silent != (choice == "1"):
-            state.silent = choice == "1"
+        silent = {"1": True, "0": False}.get(choice)         # "-": pressed again, so as the pattern says
+        if state.silent is not silent:
+            state.silent = silent
             state.save(jobs_dir)
             await query.edit_message_reply_markup(reply_markup=choose_keyboard(state, has_own_song(jobs_dir, job_id)))
     elif action == "tpl":
@@ -731,12 +736,19 @@ async def on_plan_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             return
         take_waiting_music(context, job)
         sources, state.sources = state.sources, []
+        remember = bool(own and state.silent and not own.get("silent"))
+        if remember:
+            prefs.change_pattern(own["id"], silent=True)
+            log.info("pattern %s: no speech from now on", own["id"])
+        if state.silent is None:
+            state.silent = bool(own and own.get("silent"))
         state.template, state.pattern = (templates.CUSTOM, own["text"]) if own else (choice, "")
         state.status = QUEUED
         state.save(jobs_dir)
         await query.edit_message_text(texts.CHOSEN.format(name=f"📌 {own['name']}" if own
                                                           else texts.TEMPLATE_NAMES[choice])
-                                      + (texts.CHOSEN_SILENT if state.silent else ""))
+                                      + (texts.CHOSEN_SILENT if state.silent else "")
+                                      + (texts.SILENT_REMEMBERED if remember else ""))
         task = (Task(job_id, chat_id, "new", source=sources[0]) if len(sources) == 1 else
                 Task(job_id, chat_id, "new", sources=sources))
         await enqueue(app, task, query.message)
@@ -873,8 +885,8 @@ def _pattern_button(text: str, action: str, pattern_id: str = "") -> InlineKeybo
 
 
 async def propose_pattern(app: Application, chat_id: int, found: reference.Pattern) -> None:
-    kept = prefs.propose(found.name, found.text)
-    text = texts.PATTERN_PROPOSED.format(name=kept["name"], text=kept["text"])
+    kept = prefs.propose(found.name, found.text, found.silent)
+    text = texts.PATTERN_PROPOSED.format(name=kept["name"], text=_pattern_text(kept))
     if found.missing:
         text += texts.PATTERN_MISSING.format(items="\n".join(f"• {clip(m, 150)}" for m in found.missing))
     await app.bot.send_message(chat_id, text, reply_markup=InlineKeyboardMarkup([
@@ -883,11 +895,22 @@ async def propose_pattern(app: Application, chat_id: int, found: reference.Patte
         [_pattern_button(texts.BTN_PATTERN_NO, "no", kept["id"])]]))
 
 
-def pattern_keyboard(pattern_id: str) -> InlineKeyboardMarkup:
+def pattern_label(pattern: dict) -> str:
+    return f"📌 {pattern['name']}" + (" 🔇" if pattern.get("silent") else "")
+
+
+def _pattern_text(pattern: dict) -> str:
+    return pattern["text"] + (texts.PATTERN_SILENT if pattern.get("silent") else "")
+
+
+def pattern_keyboard(pattern: dict) -> InlineKeyboardMarkup:
+    pattern_id, silent = pattern["id"], pattern.get("silent")
     return InlineKeyboardMarkup([
         [_pattern_button(texts.BTN_PATTERN_RENAME, "name", pattern_id),
          _pattern_button(texts.BTN_PATTERN_TEXT, "text", pattern_id),
          _pattern_button(texts.BTN_PATTERN_DELETE, "del", pattern_id)],
+        [_pattern_button(texts.BTN_PATTERN_SILENT.format(on="כן" if silent else "לא"), "loud" if silent else "mute",
+                         pattern_id)],
         [_pattern_button(texts.BTN_PATTERN_LIST, "list")]])
 
 
@@ -895,22 +918,28 @@ def pattern_list() -> tuple[str, InlineKeyboardMarkup | None]:
     own = prefs.patterns()
     if not own:
         return texts.PATTERN_NONE, None
-    buttons = [_pattern_button(f"📌 {p['name']}", "show", p["id"]) for p in own]
+    buttons = [_pattern_button(pattern_label(p), "show", p["id"]) for p in own]
     return texts.PATTERN_LIST, InlineKeyboardMarkup([buttons[i:i + 2] for i in range(0, len(buttons), 2)])
 
 
-def _keep_pattern(name: str, text: str, pattern_id: str = "") -> tuple[str, InlineKeyboardMarkup | None]:
+def _keep_pattern(name: str, text: str, pattern_id: str = "", silent: bool = False) -> tuple[str, InlineKeyboardMarkup | None]:
     """Save a pattern → what to tell the owner."""
-    saved = prefs.add_pattern(name, text, pattern_id)
+    saved = prefs.add_pattern(name, text, pattern_id, silent)
     if saved is None:
         return texts.PATTERN_FULL.format(n=prefs.MAX_PATTERNS), None
     prefs.drop_proposed(saved["id"])
     log.info("pattern %s saved (%d now)", saved["id"], len(prefs.patterns()))
-    return texts.PATTERN_SAVED.format(**saved), pattern_keyboard(saved["id"])
+    return _pattern_saved(saved)
+
+
+def _pattern_saved(saved: dict) -> tuple[str, InlineKeyboardMarkup]:
+    return (texts.PATTERN_SAVED.format(name=pattern_label(saved).removeprefix("📌 "), text=_pattern_text(saved)),
+            pattern_keyboard(saved))
 
 
 async def on_pattern_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """pt:<action>:<id>: a proposed pattern (save, name, no) and the saved ones (list, show, name, text, del)."""
+    """pt:<action>:<id>: a proposed pattern (save, name, no) and the saved ones (list, show, name, text, del, and
+    mute / loud: nobody speaks in its reels)."""
     query = update.callback_query
     _, action, pattern_id = ((query.data or "").split(":", 2) + ["", ""])[:3]
     chat_id, awaiting = query.message.chat_id, context.bot_data["awaiting"]
@@ -922,7 +951,8 @@ async def on_pattern_button(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
     await query.answer()
     if action == "save":
-        text, keyboard = _keep_pattern(proposed["name"], proposed["text"], pattern_id)
+        text, keyboard = _keep_pattern(proposed["name"], proposed["text"], pattern_id,
+                                       bool(proposed.get("silent")))
         if keyboard is None:                           # full: the proposal keeps its buttons
             await query.message.reply_text(text)
         else:
@@ -933,8 +963,14 @@ async def on_pattern_button(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     elif action == "list":
         text, keyboard = pattern_list()
         await query.edit_message_text(text, reply_markup=keyboard)
-    elif action == "show":
-        await query.edit_message_text(texts.PATTERN_SHOW.format(**saved), reply_markup=pattern_keyboard(pattern_id))
+    elif action in ("show", "mute", "loud"):
+        if action != "show":
+            if bool(saved.get("silent")) == (action == "mute"):       # pressed twice: nothing to redraw
+                return
+            saved = prefs.change_pattern(pattern_id, silent=action == "mute")
+            log.info("pattern %s: %s", pattern_id, "no speech from now on" if saved["silent"] else "with speech again")
+        await query.edit_message_text(texts.PATTERN_SHOW.format(name=saved["name"], text=_pattern_text(saved)),
+                                      reply_markup=pattern_keyboard(saved))
     elif action == "name":
         awaiting[chat_id] = ("pattern_name", pattern_id)
         await query.message.reply_text(texts.PATTERN_ASK_NAME.format(n=prefs.NAME_LENGTH))
@@ -952,11 +988,10 @@ async def pattern_answer(msg: Message, kind: str, pattern_id: str, text: str) ->
     """The new name or text the owner was asked for."""
     proposed = prefs.find_proposed(pattern_id)
     if kind == "pattern_name" and proposed and not prefs.find_pattern(pattern_id):
-        answer, keyboard = _keep_pattern(text, proposed["text"], pattern_id)
+        answer, keyboard = _keep_pattern(text, proposed["text"], pattern_id, bool(proposed.get("silent")))
     else:
         changed = prefs.change_pattern(pattern_id, **{"name" if kind == "pattern_name" else "text": text})
-        answer, keyboard = ((texts.PATTERN_SAVED.format(**changed), pattern_keyboard(pattern_id)) if changed
-                            else (texts.PATTERN_GONE, None))
+        answer, keyboard = _pattern_saved(changed) if changed else (texts.PATTERN_GONE, None)
     await msg.reply_text(answer, reply_markup=keyboard)
 
 

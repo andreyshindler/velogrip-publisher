@@ -34,7 +34,7 @@ def preview() -> bool:
     return bool(load().get("preview", True))
 
 
-# ---- the owner's own patterns: [{"id", "name", "text"}], and those proposed from a reference reel, not saved yet
+# ---- the owner's own patterns: [{"id", "name", "text", "silent"}] (silent: nobody speaks in its reels), and those proposed from a reference reel, not saved yet
 FIRST_ID, FIRST_NAME = "custom", "שלי"     # the single pattern of earlier versions: {"pattern": "<text>"}
 MAX_PATTERNS, MAX_PROPOSED = 10, 5
 NAME_LENGTH, TEXT_LENGTH = 24, 1500
@@ -64,19 +64,20 @@ def _free_name(name: str, others: list[dict]) -> str:
     return free
 
 
-def add_pattern(name: str, text: str, pattern_id: str = "") -> dict | None:
+def add_pattern(name: str, text: str, pattern_id: str = "", silent: bool = False) -> dict | None:
     """→ the saved pattern (its name made unique), None when there are already MAX_PATTERNS."""
     kept = patterns()
     if len(kept) >= MAX_PATTERNS:
         return None
     if not pattern_id:
         pattern_id = FIRST_ID if all(p["id"] != FIRST_ID for p in kept) else "p" + secrets.token_hex(3)
-    new = {"id": pattern_id, "name": _free_name(name, kept), "text": text.strip()[:TEXT_LENGTH]}
+    new = {"id": pattern_id, "name": _free_name(name, kept), "text": text.strip()[:TEXT_LENGTH], "silent": silent}
     save(pattern="", patterns=kept + [new])
     return new
 
 
-def change_pattern(pattern_id: str, *, name: str = "", text: str = "") -> dict | None:
+def change_pattern(pattern_id: str, *, name: str = "", text: str = "",
+                   silent: bool | None = None) -> dict | None:
     kept = patterns()
     found = next((p for p in kept if p["id"] == pattern_id), None)
     if found is None:
@@ -85,6 +86,8 @@ def change_pattern(pattern_id: str, *, name: str = "", text: str = "") -> dict |
         found["name"] = _free_name(name, [p for p in kept if p is not found])
     if text:
         found["text"] = text.strip()[:TEXT_LENGTH]
+    if silent is not None:
+        found["silent"] = silent
     save(pattern="", patterns=kept)
     return found
 
@@ -96,10 +99,10 @@ def drop_pattern(pattern_id: str) -> dict | None:
     return found
 
 
-def propose(name: str, text: str) -> dict:
+def propose(name: str, text: str, silent: bool = False) -> dict:
     """Keep a proposed pattern until the owner saves it or says no (also over a restart)."""
     new = {"id": "p" + secrets.token_hex(3), "name": " ".join(name.split())[:NAME_LENGTH].strip() or FIRST_NAME,
-           "text": text.strip()[:TEXT_LENGTH]}
+           "text": text.strip()[:TEXT_LENGTH], "silent": silent}
     save(proposed=(_entries("proposed") + [new])[-MAX_PROPOSED:])
     return new
 

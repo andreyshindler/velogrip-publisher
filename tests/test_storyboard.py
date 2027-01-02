@@ -305,6 +305,38 @@ class Storyboard(unittest.IsolatedAsyncioTestCase):
         self.press(draft, "subs:")
         await self.said("לא תומלל", mark)
 
+    async def choose_own(self, silent=None):
+        """Sends a clip, presses 🔇 / 🗣️ if asked to, and chooses the owner's first pattern → what the bot said."""
+        from bot import prefs
+        mark = len(self.fake.calls)
+        self.fake.send_video(OWNER, self.clip)
+        asked = await self.said("איזו תבנית", mark)
+        if silent is not None:
+            self.press(asked, "sil:", ":1" if silent else ":0")
+            await self.wait(lambda m, f, _: m == "editMessageReplyMarkup", mark)
+        self.press(asked, "tpl:", prefs.patterns()[0]["id"])
+        chosen = await self.said("🎬 תבנית: 📌", mark)
+        board = await self.board(mark)
+        self.press(board, "sb:", ":x")
+        await self.said("בוטל", mark)
+        return self.labels(asked), chosen["text"]
+
+    async def test_a_pattern_remembers_that_nobody_speaks(self):
+        from bot import prefs
+        prefs.add_pattern("קצב", "קלוזאפים מהירים")
+        labels, said = await self.choose_own(silent=True)
+        self.assertNotIn("עם דיבור", labels)
+        self.assertIn("אזכור", said)
+        self.assertTrue(prefs.patterns()[0]["silent"])
+        labels, said = await self.choose_own()                       # one press is enough from now on
+        self.assertIn("📌 קצב 🔇", labels)
+        self.assertIn("🗣️ עם דיבור", labels)
+        self.assertIn("🔇 בלי דיבור", said)
+        self.assertNotIn("אזכור", said)
+        await self.choose_own(silent=False)                          # this reel only
+        self.assertTrue(prefs.patterns()[0]["silent"])
+        self.assertEqual(self.heard, [False, False, True])
+
     async def test_speech_is_transcribed_unless_told(self):
         await self.new_board()
         self.assertEqual(self.heard, [True])

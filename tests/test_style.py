@@ -113,13 +113,13 @@ class StyleBot(unittest.IsolatedAsyncioTestCase):
         self.job_dirs = []
         self.patch = mock.patch.object(reference, "analyze", fake_analyze)
         self.patch.start()
-        self.notes, self.unwritten = [], None
+        self.notes, self.unwritten, self.silent = [], None, False
 
         def fake_write(job_dir, ref, settings, note=""):
             self.notes.append(note)
             if self.unwritten:
                 raise PipelineError(self.unwritten)
-            return reference.Pattern("פתיחה בקפיצה", "1. הרגע הכי חזק\n2. הסבר קצר", ["מסך מפוצל"])
+            return reference.Pattern("פתיחה בקפיצה", "1. הרגע הכי חזק\n2. הסבר קצר", ["מסך מפוצל"], self.silent)
         self.patch_write = mock.patch.object(reference, "write_pattern", fake_write)
         self.patch_write.start()
         self.app = bot_app.build_app(bot_config.load(), pipeline_config.load())
@@ -209,6 +209,24 @@ class StyleBot(unittest.IsolatedAsyncioTestCase):
         gone = await self.said("נמחקה", mark)
         self.assertIn("/pattern 1. רק הסבר", gone[1][1]["text"], "the text stays in the chat, to add it again")
         self.assertEqual(self.saved(), [])
+
+    async def test_a_pattern_without_speech(self):
+        from bot import prefs
+        self.silent = True
+        self.fake.send_text(OWNER, "סגנון https://youtu.be/1")
+        proposal = await self.said("תבנית מוצעת")
+        self.assertIn("🔇 בלי דיבור", proposal[1][1]["text"])
+        self.press(proposal, "save")
+        card = await self.said("📌 נשמר")
+        self.assertIn('"📌 פתיחה בקפיצה 🔇"', card[1][1]["text"])
+        self.assertTrue(prefs.patterns()[0]["silent"])
+        for action, now in (("loud", False), ("mute", True)):
+            mark = len(self.fake.calls)
+            self.press(card, action)
+            card = await self.said("📌 פתיחה בקפיצה", mark)
+            self.assertEqual((prefs.patterns()[0]["silent"], "🔇" in card[1][1]["text"]), (now, now))
+        prefs.change_pattern(prefs.patterns()[0]["id"], text="נוסח אחר")
+        self.assertTrue(prefs.patterns()[0]["silent"], "other changes keep it")
 
     async def test_pattern_saved_under_another_name_or_refused(self):
         self.fake.send_text(OWNER, "סגנון https://youtu.be/1")

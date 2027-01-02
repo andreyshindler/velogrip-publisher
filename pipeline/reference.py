@@ -54,11 +54,12 @@ class Pattern:
     name: str
     text: str                           # Hebrew, for the editor (and the owner) to follow
     missing: list[str] = field(default_factory=list)   # what the reference has and this bot cannot make
+    silent: bool = False                # nobody speaks in its reels: they need no transcription
 
 
 PATTERN_SCHEMA = {
-    "type": "object", "required": ["name", "pattern", "missing"],
-    "properties": {"name": {"type": "string"}, "pattern": {"type": "string"},
+    "type": "object", "required": ["name", "pattern", "speech", "missing"],
+    "properties": {"name": {"type": "string"}, "pattern": {"type": "string"}, "speech": {"type": "boolean"},
                    "missing": {"type": "array", "maxItems": 5, "items": {"type": "string"}}},
 }
 
@@ -96,6 +97,8 @@ OUR effects go where and how many, text on screen, how it ends, the total length
 person, place or object of the reference. Use only what our editor can do; replace the rest by the closest thing \
 it can do. Say what to do when the footage has no fitting shot. Never copy the reference's words or titles.
 - `name`: a Hebrew name for a button, 1–3 words, at most 20 characters, that says what is special in it.
+- `speech`: false only when nobody speaks anywhere in a reel of this pattern (pictures and music; song lyrics are \
+not speech): the owner's footage is then not transcribed and gets no captions. Otherwise, or when unsure, true.
 - `missing`: what makes the reference special and our editor cannot do, or that depends on filming (a drone, \
 an angle): up to 5 very short Hebrew phrases, the most important first. [] if nothing.
 """
@@ -116,7 +119,7 @@ def write_pattern(job_dir: Path, ref: Reference, settings: config.Settings, note
     if not text:
         raise PipelineError("the AI did not write a pattern")
     missing = data.get("missing")
-    return Pattern(name=str(data.get("name") or "").strip(), text=text,
+    return Pattern(name=str(data.get("name") or "").strip(), text=text, silent=data.get("speech") is False,
                    missing=[str(m).strip() for m in missing if str(m).strip()][:5] if isinstance(missing, list) else [])
 
 
