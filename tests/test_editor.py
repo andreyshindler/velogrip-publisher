@@ -305,6 +305,16 @@ class Screen(test_storyboard.Storyboard):
             await asyncio.sleep(0.05)
         self.fail(f"still {self.state()[1]['status']}")
 
+    async def test_trouble_on_the_phone_is_logged(self):
+        await self.draft()
+        with self.assertLogs("bot.editing", level="WARNING") as logged:
+            await self.call("trouble", what="song NotAllowedError error=0\nfake line <b>" + "x" * 300)
+        self.assertEqual(len(logged.output), 1)
+        self.assertIn("song NotAllowedError error=0fake line b", logged.output[0])
+        self.assertNotIn("\n", logged.output[0])
+        self.assertLess(len(logged.output[0]), 250)
+        await self.call("trouble", auth="x", want=401, what="x")
+
     async def test_all_changes_in_one_render(self):
         await self.draft()
         self.words()

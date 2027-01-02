@@ -328,10 +328,10 @@ function render() {
 }
 
 /* ------------------------------------------------------------------ listening to a song */
-let hearing = null;
+let hearing = null, songFrom = 0, pressed = 0;
 const lengths = {};
 // where the chosen song is now; before it was played: where the reel takes it from
-const songAt = () => song.dataset.name === E.music.choice && song.readyState ? song.currentTime : +E.music.start || 0;
+const songAt = () => song.dataset.name !== E.music.choice ? +E.music.start || 0 : song.readyState ? song.currentTime : songFrom;
 function songTime() {                     // while it plays: only the numbers and the mark on the slider move
   const put = (id, text) => { const x = $(id); if (x) x.textContent = text; }, of = c => lengths[c] ? " / " + clock(lengths[c]) : "";
   put("rowNow", clock(song.currentTime) + of(hearing));
@@ -343,16 +343,42 @@ function songTime() {                     // while it plays: only the numbers an
 }
 for (const k of ["timeupdate", "seeked"]) song.addEventListener(k, () => { if (D && tab === "music") songTime(); });
 function music() { hearing = song.paused ? null : hearing; if (D && tab === "music") render(); }
-function hear(c, from) {
-  stop();
-  hearing = c;
-  const go = () => { song.currentTime = from; };
+function ready(c, from) {                 // the song, standing at `from`
+  songFrom = from;
   if (song.dataset.name !== c) {
     song.dataset.name = c;
     song.src = media("song", "?name=" + encodeURIComponent(c));
-    song.addEventListener("loadedmetadata", () => { lengths[c] = song.duration; go(); render(); }, {once: true});
-  } else go();
-  song.play().catch(() => { hearing = null; toast("השיר לא נטען"); render(); });
+    song.load();                          // in a tap: an iPhone then lets the slider start it too, which is no tap
+  } else if (song.readyState) song.currentTime = from;
+}
+function getReady() {                     // the chosen song loads when the music tab opens, not at the first press
+  const c = E.music.choice;
+  if (c && !hearing && song.dataset.name !== c) ready(c, +E.music.start || 0);
+}
+song.addEventListener("loadedmetadata", () => {
+  lengths[song.dataset.name] = song.duration;
+  song.currentTime = songFrom;
+  const r = $("from");
+  if (!r || song.dataset.name !== E.music.choice) return;
+  r.max = Math.max(30, Math.floor(song.duration) - 5); r.value = +E.music.start || 0;
+  songTime();
+});
+song.addEventListener("error", () => { song.dataset.name = ""; });      // the next press loads it afresh
+function hear(c, from, again) {
+  const mine = ++pressed;
+  stop();
+  hearing = c;
+  ready(c, from);
+  song.play().catch(e => {
+    if (e.name !== "AbortError") call("trouble", {what: `song ${e.name} error=${song.error?.code || 0} ready=${song.readyState} net=${song.networkState} again=${again ? 1 : 0}`}).catch(() => {});
+    if (mine !== pressed) return;         // another press came after this one
+    if (!["AbortError", "NotAllowedError"].includes(e.name)) {
+      song.dataset.name = "";
+      if (!again) return hear(c, from, true);
+      toast("השיר לא נטען. נסה שוב בעוד רגע");
+    } else if (e.name === "NotAllowedError") toast("לחץ על ▶ כדי לשמוע מכאן");
+    hearing = song.paused ? null : hearing; render();
+  });
   render();
 }
 song.addEventListener("ended", () => { hearing = null; if (D) render(); });
@@ -450,7 +476,7 @@ document.addEventListener("click", e => {
   const d = b.dataset, two = s => s.split(",");
   if (d.act) ACT[d.act]();
   else if (d.link) tg?.openLink ? tg.openLink(d.link) : window.open(d.link);
-  else if (d.tab) { tab = d.tab; $("panel").scrollTop = 0; render(); }
+  else if (d.tab) { tab = d.tab; $("panel").scrollTop = 0; if (tab === "music") getReady(); render(); }
   else if (d.pick) {
     const o = layout().find(o => o.s.id === +d.pick);
     picked = picked === +d.pick ? null : +d.pick; stop(); render(); seek(o.a + .01);
@@ -471,7 +497,7 @@ document.addEventListener("click", e => {
     seek(edge === "start" ? o.a + .01 : o.a + moving(s) - .05);      // the frame that is now the edge
   } else if (d.go) { stop(); seek(+d.go + .02); }
   else if (d.clear) change(() => { E.lines[d.clear] = ""; });
-  else if (d.track !== undefined) change(() => { const b = B.music; E.music.choice = d.track; E.music.start = d.track === b.choice ? b.start : 0; });
+  else if (d.track !== undefined) change(() => { const b = B.music; E.music.choice = d.track; E.music.start = d.track === b.choice ? b.start : 0; getReady(); });
   else if (d.hear) { if (hearing === d.hear) { song.pause(); music(); } else hear(d.hear, d.hear === E.music.choice && E.music.start !== "loudest" ? E.music.start : 0); }
   else if (d.listen !== undefined) { if (hearing === E.music.choice) { song.pause(); music(); } else hear(E.music.choice, songAt()); }
   else if (d.jump) {

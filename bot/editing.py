@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from datetime import datetime
 
@@ -99,6 +100,12 @@ class Actions:
         return {**answer, **shown, "version": self._version(state, job), "caption": caption, "cover": state.cover,
                 "caption_max": CAPTION_MAX, "ask_max": ASK_MAX, "number": state.revisions + 1,
                 "media": web.media_base(bot._bs(self.app).token, job_id)}
+
+    async def trouble(self, job_id: str, body: dict) -> dict:
+        """Something did not work on the owner's phone: into the log, where it can be found."""
+        what = re.sub(r"[^A-Za-z0-9 =.:-]", "", str(body.get("what") or ""))[:120]
+        log.warning("edit screen: trouble on the phone for %s: %s", job_id, what)
+        return {}
 
     async def status(self, job_id: str, body: dict) -> dict:
         state = JobState.load(self.jobs_dir, job_id)

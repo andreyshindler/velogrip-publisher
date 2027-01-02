@@ -119,7 +119,7 @@ def media_allowed(token: str, job_id: str, pass_: str) -> bool:
 
 # ------------------------------------------------------------------------------- the server
 class Server:
-    """actions: an object with the coroutines open, status, apply, publish, unschedule, delete (bot/editing.py),
+    """actions: an object with the coroutines open, status, apply, publish, unschedule, delete, trouble (bot/editing.py),
     each taking the job id and the request's JSON and returning JSON; they raise Refused to say no."""
 
     def __init__(self, settings, jobs_dir: Path, music_dir: Path, actions):
@@ -133,7 +133,7 @@ class Server:
         app.router.add_get("/logs", self._logs)
         app.router.add_get(r"/{name:(?:app\.js|app\.css)}", self._static)
         app.router.add_get(r"/fonts/{name:[a-z0-9-]+\.woff2}", self._font)
-        app.router.add_post(r"/api/{action:open|status|apply|publish|unschedule|delete}", self._api)
+        app.router.add_post(r"/api/{action:open|status|apply|publish|unschedule|delete|trouble}", self._api)
         app.router.add_get("/m/{job}/{pass}/{name:video|draft|song|still}", self._media)
         self.app = app
 
@@ -209,7 +209,7 @@ class Server:
         job_id = body.get("job") if isinstance(body, dict) else None
         if not isinstance(job_id, str) or not JOB_ID.match(job_id):
             return web.json_response({"error": "gone", "message": texts.EDIT_ERRORS["gone"]}, status=404)
-        if request.match_info["action"] != "status":             # that one is asked every 2 seconds
+        if request.match_info["action"] not in ("status", "trouble"):    # every 2 seconds; logs by itself
             log.info("edit screen: %s %s", request.match_info["action"], job_id)
         try:
             data = await getattr(self.actions, request.match_info["action"])(job_id, body)
