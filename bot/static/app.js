@@ -261,16 +261,20 @@ const VIEW = {
     <button class="sq x" data-clear="${l.id}" ${text(l) ? "" : "disabled"} aria-label="מחק את שורה ${i + 1}">×</button></div>`).join(""),
   music: () => {
     const all = ["", ...(D.music.uploaded !== null ? ["uploaded"] : []), ...D.music.tracks], m = E.music;
-    return all.map(c => `<div class="track"><p dir="auto">${esc(trackName(c))}</p>
+    return all.map(c => `<div class="track"><p dir="auto">${esc(trackName(c))}</p>${c && hearing === c && m.choice !== c ? `<span class="time" id="rowNow"></span>` : ""}
       ${c ? `<button data-hear="${esc(c)}" aria-label="האזן">${svg(hearing === c ? "pause" : "play")}</button>` : ""}
       <button data-track="${esc(c)}" class="${m.choice === c ? "go" : ""}" aria-pressed="${m.choice === c}">${m.choice === c ? "נבחר" : "בחר"}</button></div>`).join("")
       + (m.choice ? `<label for="volume">עוצמה: <span id="volumeNow">${Math.round(m.volume * 100)}%</span></label>
       <input type="range" id="volume" min="0" max="${m.volume > 1 ? 150 : 100}" step="5" value="${Math.round(m.volume * 100)}">
       <label for="from">מאיפה בשיר: <span id="fromNow">${startName(m.start)}</span></label>
-      <input type="range" id="from" min="0" max="${Math.max(30, Math.floor(lengths[m.choice] || 180) - 5)}" step="1" value="${m.start === "loudest" ? 0 : m.start}">
+      <div class="from"><input type="range" id="from" min="0" max="${Math.max(30, Math.floor(lengths[m.choice] || 180) - 5)}" step="1" value="${m.start === "loudest" ? 0 : m.start}"><i id="songHead"></i></div>
+      <div class="now"><button data-listen aria-label="${hearing === m.choice ? "עצור את השיר" : "נגן את השיר"}">${svg(hearing === m.choice ? "pause" : "play")}</button>
+      <p><small>${hearing === m.choice ? "מתנגן עכשיו" : "עומד ב"}</small><b class="time" id="songNow"></b></p>
+      <button data-jump="-5" aria-label="5 שניות אחורה">5−</button><button data-jump="5" aria-label="5 שניות קדימה">5+</button></div>
+      <button class="wide" data-from-here>התחל את השיר מכאן: <b class="time" id="hereNow"></b></button>
       <button class="wide" data-loudest>קח את החלק הכי חזק</button>
       <button class="wide" data-beat aria-pressed="${m.beat}">חיתוכים לפי הקצב: ${m.beat ? "כן" : "לא"}</button>
-      <p class="hint">כשזה פועל, חיתוך בלי דיבור זז עד חצי שנייה אל הפעימה הקרובה.</p>` : "")
+      <p class="hint">כשזה פועל, שוטים בלי דיבור מקבלים אורך של תיבות מהשיר, והחיתוך נופל על הפעימה החזקה.</p>` : "")
       + `<p class="hint top">כאן שומעים את השיר לבד. בריל הוא נחלש מעצמו כשמדברים, וזה נשמע אחרי העדכון. שיר חדש: שלח אותו לבוט בצ'אט.</p>`;
   },
   cover: () => {
@@ -319,12 +323,25 @@ function render() {
   const y = $("panel").scrollTop;
   $("panel").innerHTML = VIEW[tab]();
   $("panel").scrollTop = y;
+  if (tab === "music") songTime();
   bars(); paint();
 }
 
 /* ------------------------------------------------------------------ listening to a song */
 let hearing = null;
 const lengths = {};
+// where the chosen song is now; before it was played: where the reel takes it from
+const songAt = () => song.dataset.name === E.music.choice && song.readyState ? song.currentTime : +E.music.start || 0;
+function songTime() {                     // while it plays: only the numbers and the mark on the slider move
+  const put = (id, text) => { const x = $(id); if (x) x.textContent = text; }, of = c => lengths[c] ? " / " + clock(lengths[c]) : "";
+  put("rowNow", clock(song.currentTime) + of(hearing));
+  if (!$("songNow")) return;
+  const now = songAt(), r = $("from");
+  put("songNow", clock(now) + of(E.music.choice)); put("hereNow", clock(now));
+  $("panel").querySelector("[data-from-here]").disabled = Math.floor(now) === E.music.start;
+  $("songHead").style.setProperty("--at", Math.min(1, now / r.max));
+}
+for (const k of ["timeupdate", "seeked"]) song.addEventListener(k, () => { if (D && tab === "music") songTime(); });
 function music() { hearing = song.paused ? null : hearing; if (D && tab === "music") render(); }
 function hear(c, from) {
   stop();
@@ -456,6 +473,11 @@ document.addEventListener("click", e => {
   else if (d.clear) change(() => { E.lines[d.clear] = ""; });
   else if (d.track !== undefined) change(() => { const b = B.music; E.music.choice = d.track; E.music.start = d.track === b.choice ? b.start : 0; });
   else if (d.hear) { if (hearing === d.hear) { song.pause(); music(); } else hear(d.hear, d.hear === E.music.choice && E.music.start !== "loudest" ? E.music.start : 0); }
+  else if (d.listen !== undefined) { if (hearing === E.music.choice) { song.pause(); music(); } else hear(E.music.choice, songAt()); }
+  else if (d.jump) {
+    const c = E.music.choice, to = Math.max(0, Math.min((lengths[c] || 3600) - 1, songAt() + +d.jump));
+    if (song.dataset.name === c && song.readyState) { song.currentTime = to; songTime(); } else hear(c, to);
+  } else if (d.fromHere !== undefined) { const at = Math.floor(songAt()); change(() => { E.music.start = at; }); toast(`השיר יתחיל ב־${clock(at)}`); }
   else if (d.loudest !== undefined) change(() => { E.music.start = "loudest"; });
   else if (d.beat !== undefined) change(() => { E.music.beat = !E.music.beat; });
   else if (d.cover) { const [id, off] = two(d.cover).map(Number), o = layout().find(o => o.s.id === id); change(() => { E.cover = {id, off}; }); stop(); seek(o.a + off); }
