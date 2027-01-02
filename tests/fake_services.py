@@ -283,12 +283,22 @@ class _Handler(BaseHTTPRequestHandler):
         if verb == "POST" and parts[-1] == "media":
             cid = f"c{len(ig['containers']) + 1}"
             ig["containers"][cid] = {"caption": params.get("caption"), "polls": 0, "media_type": params.get("media_type"),
-                                     "thumb_offset": params.get("thumb_offset")}
+                                     "thumb_offset": params.get("thumb_offset"),
+                                     "audio": params.get("audio_configuration")}
             return self._send({"id": cid})
         if verb == "POST" and parts[-1] == "media_publish":
             mid = f"m{len(ig['published']) + 1}"
             ig["published"].append({"id": mid, "creation_id": params.get("creation_id")})
             return self._send({"id": mid})
+        if verb == "GET" and parts[-1] == "ig_audio":
+            if ig.get("audio_error"):
+                return self._send({"error": {"message": ig["audio_error"], "code": 10}}, 403)
+            found = ig.get("songs", {}).get(params.get("search_query", ""), [])
+            ig.setdefault("searches", []).append(params.get("search_query"))
+            return self._send({"data": [{"audio_id": s, "title": f"Song {s}", "display_artist": "Band",
+                                         "duration_in_ms": 30000, "audio_type": "music",
+                                         "download_url": f"{self.fake.url}/file/bot1/{s}" if s in self.fake.files else None}
+                                        for s in found]})
         if verb == "GET" and parts[0] in ig["containers"]:
             c = ig["containers"][parts[0]]
             c["polls"] += 1

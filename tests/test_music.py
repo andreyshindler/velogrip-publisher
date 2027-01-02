@@ -417,7 +417,7 @@ class WhichDraft(BotCase):
         self.fake.press(OWNER, json.loads(sent["reply_markup"])["inline_keyboard"][0][0]["callback_data"], sent["_mid"])
         await self.said("נבחר: מ-1:10")
         self.assertEqual(json.loads((self.music / "next" / "next.json").read_text()),
-                         {"name": "Flow", "later": True, "start": 70.0})
+                         {"name": "Flow", "start": 70.0})
         self.assertFalse((self.music / "next" / "previews").exists())
         self.assertEqual(self.started, [])
 

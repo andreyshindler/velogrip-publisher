@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
@@ -18,6 +19,8 @@ NEAR = 1.5            # seconds: how far outside its shot a moment of action may
 # "sent": as filmed (sorted by source time, only the teaser first); "editor": the editor's order;
 # "manual": the owner's order from the storyboard
 ORDERS = ("sent", "editor", "manual")
+HASHTAGS = 5          # Instagram takes no more on a post (December 2025)
+HOOK_LENGTH = 60
 BADGES = ("cross", "check")
 
 
@@ -92,6 +95,7 @@ class EditPlan:
     crop_focus: float = 0.5              # 0 = left edge, 1 = right edge (landscape → portrait crop)
     hook: str = ""                       # big title over the first seconds
     hook_seconds: float = 2.5
+    hooks: list[str] = field(default_factory=list)   # titles the owner can choose from; the chosen one is `hook`
     captions: bool = True
     caption_position: str = "bottom"     # bottom | center
     caption_lines: list[CaptionLine] | None = None   # corrected text; None → use transcript words
@@ -102,6 +106,7 @@ class EditPlan:
     beat_sync: bool = True               # with music: cuts without speech move to the song's beats (beats.py)
     drop_effect: str = "flash"           # how the shot starts where the song drops: flash | zoom | none
     fitted: dict | None = None           # the music these shots were fitted to, and how (run.cuts_on_beat)
+    song_idea: dict | None = None        # no music yet: what would fit, {"mood", "search", "track"} (song_idea())
     hand_timed: bool = False             # the owner set the shots' times: cuts move only to the nearest beat
     ig_caption: str = ""
     hashtags: list[str] = field(default_factory=list)
@@ -171,6 +176,29 @@ def music_start(value: Any) -> float | str | None:
     except (TypeError, ValueError):
         return None
     return round(min(3600.0, max(0.0, v)), 2) if math.isfinite(v) else None
+
+
+def titles(hook: str, options: Any) -> list[str]:
+    """The titles to choose from, the chosen one among them; nothing to choose → []."""
+    found: list[str] = []
+    for text in options if isinstance(options, list) else []:
+        text = " ".join(text.split())[:HOOK_LENGTH] if isinstance(text, str) else ""
+        if text and text not in found:
+            found.append(text)
+    if hook and hook not in found:
+        found.insert(0, hook)
+    return found[:4] if len(found) > 1 else []
+
+
+def song_idea(value: Any) -> dict | None:
+    """What music would fit: the mood for the owner (Hebrew), words to search for (English), a library track."""
+    if not isinstance(value, dict):
+        return None
+    mood = " ".join(str(value.get("mood") or "").split())[:120]
+    search = " ".join(re.findall(r"[A-Za-z]+", str(value.get("search") or ""))[:3]).lower()[:40]
+    if not mood and not search:
+        return None
+    return {"mood": mood, "search": search, "track": str(value.get("track") or "").strip()[:80]}
 
 
 def _at_cut(t: float, cuts: list[float]) -> bool:
@@ -340,12 +368,15 @@ def from_dict(data: dict, *, source_duration: float, max_seconds: float, keep_or
     framing = data.get("framing") if data.get("framing") in ("crop", "fit") else "crop"
     position = data.get("caption_position") if data.get("caption_position") in ("bottom", "center") else "bottom"
 
+    hook = " ".join(str(data.get("hook") or "").split())[:HOOK_LENGTH]
+
     return EditPlan(
         segments=trimmed,
         framing=framing,
         crop_focus=_num(data.get("crop_focus"), 0.5, 0.0, 1.0),
-        hook=str(data.get("hook") or "").strip()[:60],
+        hook=hook,
         hook_seconds=_num(data.get("hook_seconds"), 2.5, 1.0, 5.0),
+        hooks=titles(hook, data.get("hooks")),
         captions=bool(data.get("captions", True)),
         caption_position=position,
         caption_lines=lines,
@@ -356,9 +387,10 @@ def from_dict(data: dict, *, source_duration: float, max_seconds: float, keep_or
         beat_sync=data.get("beat_sync") is not False,
         drop_effect=data.get("drop_effect") if data.get("drop_effect") in ("zoom", "none") else "flash",
         fitted=data["fitted"] if isinstance(data.get("fitted"), dict) else None,
+        song_idea=song_idea(data.get("song_idea")),
         hand_timed=data.get("hand_timed") is True,
         ig_caption=str(data.get("ig_caption") or "").strip()[:2000],
-        hashtags=[str(h).strip() for h in hashtags if str(h).strip()][:15],
+        hashtags=[str(h).strip() for h in hashtags if str(h).strip()][:HASHTAGS],
         summary=str(data.get("summary") or "").strip(),
         order=order,
         outro=outro,

@@ -194,7 +194,8 @@ def build_html(plan: EditPlan, lines: list[Line], duration: float, brand: dict, 
         hd = min(plan.hook_seconds, duration)
         body.append(f'<div {_attrs(id="hook", **{"class": "clip hook"}, data_start="0", data_duration=f"{hd:.3f}", data_track_index="2")}>'
                     f'<span class="box" dir="auto">{html.escape(plan.hook)}</span></div>')
-        js.append('tl.from("#hook .box", {scale: 0.6, opacity: 0, duration: 0.35, ease: "back.out(2)"}, 0);')
+        # there from the very first frame (also in the feed's still picture), then it settles
+        js.append('tl.fromTo("#hook .box", {scale: 1.08}, {scale: 1, duration: 0.35, ease: "power2.out"}, 0);')
         js.append(f'tl.to("#hook .box", {{opacity: 0, y: -40, duration: 0.25, ease: "power1.in"}}, {max(0.4, hd - 0.25):.3f});')
 
     if plan.captions:

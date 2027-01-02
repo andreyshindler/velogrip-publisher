@@ -319,13 +319,17 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
     if not track:
         plan.music, plan.music_start = "", None
     music_from, synced = 0.0, Synced()
+    instagram = upload_info(job).get("instagram") if track and plan.music == music_mod.UPLOADED else None
     if track:
+        if instagram:                                    # Instagram always plays it from its first second
+            plan.music_start = 0.0
         start = plan.music_start
         if start is None and plan.music == music_mod.UPLOADED:
             start = upload_start(job)                    # a time sent with the track ("1:20")
         footage = [(offset, i.duration, name) for offset, i, name in _sources(meta)]
         synced = cuts_on_beat(plan, track, start, words, info.duration, max_seconds,
-                              lambda times: actions.find(job.path, settings, footage, times))
+                              lambda times: actions.find(job.path, settings, footage, times),
+                              fixed=bool(instagram))
         music_from = synced.start
     job.write_json("plan.json", plan.to_dict())
     on_beat = {"on_beat": (synced.on, synced.cuts), "strong": synced.strong,
@@ -343,8 +347,14 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
         duration = media.cut_pieces(inputs, job.file("edit.mp4"), pieces, progress=_within(progress, "cut"))
         if settings.voice_clean and info.has_audio and plan.original_volume > 0.01:
             media.clean_voice(job.file("edit.mp4"), speech=any(plan.map_span(w.start, w.end) for w in words))
-    bed = None
-    if track:
+    bed, attach = None, None
+    if instagram:                    # one volume from start to end: below the speech when there is any
+        talk = info.has_audio and plan.original_volume > 0.05 and any(plan.map_span(w.start, w.end) for w in words)
+        level = min(1.0, plan.music_volume) * (music_mod.DUCK if talk else 1)
+        attach = {"audio_id": instagram, "audio_volume": max(1, round(100 * level)), "video_volume": 100}
+        bed = music_mod.prepare_track(track, job.file("music.m4a"), duration=duration, level=level, speech=[],
+                                      fade_in=0.05)
+    elif track:
         speech = []
         if info.has_audio and plan.original_volume > 0.05:   # duck only under speech that is heard
             speech = [piece for w in words for piece in plan.map_span(w.start, w.end)]
@@ -361,6 +371,13 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
         log.warning("lint reported %d error(s); rendering anyway", len(errors))
     t_render = time.monotonic()
     progress("render")
+    job.file("publish.mp4").unlink(missing_ok=True)
+
+    def without_song() -> None:
+        if attach:
+            media.with_footage_sound(job.file("draft.mp4"), job.file("edit.mp4"), job.file("publish.mp4"),
+                                     duration=duration, volume=plan.original_volume)
+
     if overlay:      # Chrome paints only the graphics; ffmpeg lays them on the footage and encodes once
         frames = job.file("overlay")
         try:
@@ -369,6 +386,7 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
                 final = media.composite(job.file("edit.mp4"), frames, job.file("draft.mp4"), duration=duration,
                                         footage_volume=plan.original_volume, music=bed,
                                         progress=lambda f: progress("render", 0.75 + 0.25 * f))
+                without_song()
         finally:
             shutil.rmtree(frames, ignore_errors=True)
             job.file("edit.mp4").unlink(missing_ok=True)   # every draft cuts afresh; the near-lossless cut is big
@@ -377,6 +395,7 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
             render.render(project, job.file("rendered.mp4"), settings, _within(progress, "render"))
         final = media.finalize(job.file("rendered.mp4"), job.file("draft.mp4"))
         job.file("rendered.mp4").unlink(missing_ok=True)
+        without_song()
 
     summary = {
         "job": job.id,
@@ -389,6 +408,7 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
         "summary": plan.summary,
         "music": track_name,
         "music_from": round(music_from, 1),
+        "instagram_audio": attach,                       # publish.mp4 goes up with this song (ig_audio.py)
         **on_beat,
         "segments": [asdict(s) for s in plan.segments],
         "timing": {"plan": round(t_plan - t0, 1), "cut+compose": round(t_render - t_plan, 1),
@@ -411,11 +431,13 @@ class Synced:
 
 
 def cuts_on_beat(plan: EditPlan, track: Path, asked: float | str | None, words: list, source_duration: float,
-                 max_seconds: float, locate: Callable[[list[float]], list[float | None]] | None = None) -> Synced:
+                 max_seconds: float, locate: Callable[[list[float]], list[float | None]] | None = None,
+                 fixed: bool = False) -> Synced:
     """Starts the music on a strong beat and moves the plan's cuts to the song's beats. Nothing moves when the
     owner does not want it or the music has no clear beat. Shots that were already fitted to this part of this
     track stay as they are: the owner may have approved them.
-    locate: the editor's rough times of the action → the exact ones (actions.find)."""
+    locate: the editor's rough times of the action → the exact ones (actions.find).
+    fixed: the music has to start exactly where asked."""
     if not plan.beat_sync or len(plan.segments) < 2:
         plan.fitted = None
         return Synced(music_mod.resolve_start(track, asked, plan.duration))
@@ -442,7 +464,7 @@ def cuts_on_beat(plan: EditPlan, track: Path, asked: float | str | None, words: 
         return Synced(start)
     if not music.beats:
         return Synced(start)
-    shift = beats.first_bar(music, start)
+    shift = 0.0 if fixed else beats.first_bar(music, start)
     music = music.moved(-shift)
     moments = [s for s in plan.segments if s.aim is not None] if locate else []
     for shot, exact in zip(moments, locate([s.action for s in moments]) if moments else []):
@@ -457,6 +479,22 @@ def cuts_on_beat(plan: EditPlan, track: Path, asked: float | str | None, words: 
     synced = Synced(round(start + shift, 3), on, cuts, strong, music.drop, hits, hits_strong)
     plan.fitted = {"song": song, "shots": shots(), "result": asdict(synced)}
     return synced
+
+
+def has_rhythm(job: Job, settings: config.Settings) -> bool | None:
+    """Will the cuts fall on the strong beats of the planned reel's song? None when that is not known."""
+    plan = load_plan(job, settings)
+    track, _ = job_track(job, settings)
+    if track is None or not plan.beat_sync or len(plan.segments) < 2:
+        return None
+    start = plan.music_start
+    if start is None and plan.music == music_mod.UPLOADED:
+        start = upload_start(job)
+    try:
+        return bool(beats.hear(track, music_mod.resolve_start(track, start, plan.duration), plan.duration).bars)
+    except (PipelineError, OSError) as exc:
+        log.warning("no rhythm check: %s", exc)
+        return None
 
 
 def song_bar(track: Path, start: float) -> float:
@@ -642,18 +680,22 @@ def uploaded_music(job: Job) -> Path | None:
     return files[0] if files else None
 
 
-def upload_name(job: Job) -> str:
+def upload_info(job: Job) -> dict:
+    """What is known about the owner's track: "name", "start" (the chosen part), "instagram" (the id of a song of
+    Instagram's own), "waiting" (the reel was already being made when it came: bot/app.py)."""
     try:
-        return str(job.read_json(f"{UPLOAD_STEM}.json").get("name") or "")
+        data = job.read_json(f"{UPLOAD_STEM}.json")
     except (OSError, ValueError):
-        return ""
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def upload_name(job: Job) -> str:
+    return str(upload_info(job).get("name") or "")
 
 
 def upload_start(job: Job) -> float | None:
-    try:
-        return plan_mod.music_start(job.read_json(f"{UPLOAD_STEM}.json").get("start"))
-    except (OSError, ValueError, AttributeError):
-        return None
+    return plan_mod.music_start(upload_info(job).get("start"))
 
 
 def job_track(job: Job, settings: config.Settings) -> tuple[Path | None, str]:

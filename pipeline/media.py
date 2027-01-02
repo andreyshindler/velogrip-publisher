@@ -657,6 +657,16 @@ def composite(edit: Path, frames: Path, out: Path, *, duration: float, footage_v
     return probe(out)
 
 
+def with_footage_sound(video: Path, edit: Path, out: Path, *, duration: float, volume: float) -> None:
+    """The finished picture with only the footage's own sound (silence when it has none): for a song that
+    Instagram adds by itself."""
+    heard = volume > 0.01 and probe(edit).has_audio
+    sound = ["-i", edit] if heard else ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
+    run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", video, *sound, "-map", "0:v:0", "-map", "1:a:0",
+         "-c:v", "copy", "-af", f"aresample=48000,volume={volume if heard else 1:.3f},apad", "-t", f"{duration:.3f}",
+         "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", out], timeout=10 * 60)
+
+
 def finalize(rendered: Path, out: Path) -> MediaInfo:
     """Instagram-friendly container: H.264 yuv420p, AAC 48 kHz stereo, moov atom first."""
     info = probe(rendered)

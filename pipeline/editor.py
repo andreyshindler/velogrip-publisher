@@ -25,14 +25,16 @@ SCHEMA_EXAMPLE = {
     "crop_focus": 0.5,
     "hook": "ככה עוברים מדרגה",
     "hook_seconds": 2.5,
+    "hooks": ["ככה עוברים מדרגה", "הטעות שמפילה אותך במדרגה", "מדרגה ראשונה בלי לפחד"],
     "captions": True,
     "caption_position": "bottom",
     "caption_lines": [{"start": 4.3, "end": 5.6, "text": "מסתכלים קדימה"}],
     "original_volume": 1.0,
     "music": "",
+    "song_idea": {"mood": "קצבי, תופים ברורים, בלי שירה", "search": "energetic drums", "track": ""},
     "music_volume": 0.5,
     "ig_caption": "…",
-    "hashtags": ["#mtb", "#אופנייםהרים"],
+    "hashtags": ["#mtb", "#אופניהרים", "#רכיבתשטח"],
     "summary": "…",
     "outro": False,
 }
@@ -53,6 +55,7 @@ timestamp (H:MM:SS.mmm). Open it with the Read tool before deciding anything.
 ## Rules
 - Reel length: at most {max_seconds:.0f}s, at least 5s. If the instruction names a length, aim for it.
 {order_rule}
+{opening}
 - `segments`: source-time ranges to keep. Keep the riding action (drops, jumps, \
 berms, technical lines, good form) and any useful explanation; cut setup, walking, standing, dead air. \
 Each segment at least 1s. Never cut in the middle of a spoken word.
@@ -62,7 +65,13 @@ biggest moment or on a music beat), "fade" (from black, for a change of place or
 reels use few effects: at most about one transition per 8–10 s, never two in a row, and none on the first shot.
 - `framing`: portrait source → "crop". Landscape source → "crop" with `crop_focus` (0 = left, 1 = right) \
 placed on the rider, or "fit" (whole frame on a blurred background) when the whole frame matters.
-- `hook`: a punchy on-screen title for the first `hook_seconds`, in Hebrew, at most 6 words; "" for none.
+- `hooks`: three different on-screen titles for the owner to choose from, in Hebrew, at most 6 words each, \
+the best one first. Each makes a stranger want to see what comes next, in another way: a mistake or a problem \
+("הטעות שמפילה אותך במדרגה"), what they will be able to do ("מדרגה ראשונה בלי לפחד"), curiosity or feeling \
+("תראו מה קורה בסוף"). Promise only what the reel really shows. `hook`: the first of them, shown for \
+`hook_seconds`. When the owner wants no title: "" and []. In a re-edit `hook` stays \
+the title of the previous plan (the owner may have chosen it) unless the feedback is about it or the reel became \
+something else.
 - `caption_lines`: only if there is real speech in the kept segments. Every spoken word, in the language \
 spoken, 2–5 words per line, with source timestamps taken from the transcript. Otherwise [] and \
 `captions`: false. Keep the rider's voice exactly: exclamations, repeated sounds and slang are the emotion \
@@ -77,15 +86,25 @@ Russian phrase that the transcript wrote in Hebrew letters ("דת מרוז") is 
 a single Russian word inside a Hebrew sentence stays in Hebrew letters.
 - `original_volume` 0–2 (1 = unchanged).
 - `music`: {music_rule}
+- `song_idea`: only when `music` is "" and the owner did not ask for no music: what would fit this video, so \
+that the owner can choose a song. `mood`: up to 12 Hebrew words on pace, instruments and feeling; `search`: 1–3 \
+English words to search a music site with (for example "calm acoustic"); `track`: the exact name of the library track \
+that fits, or "". Fit what is seen: clear drums for action; quiet, without singing, under an explanation; warm and \
+gentle for family. Set `music_volume` as if that song plays. With music, or when none is wanted: empty strings.
 - `music_volume` 0–1.5: the music's level where nobody speaks (0.5 = normal, 0.8 = loud for action-only clips); it is lowered automatically under speech, so explanations stay clear.
 - `beat_sync`: leave it out. With music, cuts without speech around them are moved to the song's strong \
 beats for you (by up to half a bar): never work out beats yourself. false only if the owner does not want that.
 - `action` (per segment): in every segment without speech that shows a real moment of action, the time it hits: the landing of a jump or a drop, the wheel coming down after a hop, the deepest lean of a turn. Your best estimate from the frames is enough: it is measured to the frame afterwards, and the picture is moved so that it falls on a strong beat of the music. Only a moment you can see in the grid or between two of its frames; with `picture` it is the time in that picture. Leave it out where nothing special happens: most segments have none.
 - `drop_effect`: leave it out. When the song has a clear drop, the shot that starts there gets a white flash. \
 "zoom" or "none" only if the owner asks for that.
-- `ig_caption`: Instagram caption in Hebrew, 1–3 short sentences, warm and direct, at most one emoji, may \
-end with a soft call to book a lesson. No phone numbers, links or prices unless the instruction gives them.
-- `hashtags`: 5–10, Hebrew and English mixed.
+- `ig_caption`: Instagram caption in Hebrew, 1–3 short sentences, warm and direct, at most one emoji. No phone \
+numbers, links or prices unless the instruction gives them. Write it for what this video is:
+  - teaching: the first sentence says it in the words people search for ("איך יורדים מדרגה באופני הרים"); it may \
+end with one soft request: to book a lesson, or to send it to a friend who needs it.
+  - riding or action: what happens there; may end by inviting to send it to a riding partner. No lesson.
+  - family, a child, a personal moment: the feeling, in a parent's words. Never an invitation to a lesson, nothing \
+that sells, even when the pattern or an earlier caption had one.
+- `hashtags`: 3–5 (Instagram takes no more than 5), exact ones for this video, Hebrew and English mixed.
 - `summary`: one short Hebrew sentence for the owner explaining what you kept and why.
 
 ## Effects (optional, per segment unless said otherwise; use few, only what the pattern or the instruction calls for)
@@ -110,6 +129,11 @@ Reply with ONLY one JSON object (no prose, no code fence), with these keys (add 
 {schema}
 """
 
+OPENING = """- OPENING: people decide in the first 1–3 seconds. The very first frame already shows something \
+happening: start the first shot where the movement is, never on someone standing, walking up or getting ready. When \
+the reel would open with quiet footage or with talk, put a `teaser` first (see Effects). Except: a reel that opens \
+with a spoken greeting may simply start with it, unless the pattern or the owner asks for a teaser."""
+
 SCHEMA_EXAMPLE_CLIPS = {**SCHEMA_EXAMPLE, "segments": [{"start": 41.2, "end": 43.0, "focus": 0.6},
                                                      {"start": 3.0, "end": 9.5},
                                                      {"start": 22.4, "end": 25.9, "action": 24.2, "transition": "zoom"}]}
@@ -120,7 +144,7 @@ def multi_brief(brief: str) -> str:
     head, rest = brief.split("## Source clip", 1)
     _, rules = rest.split("## Rules", 1)
     seg_start = rules.index("- `segments`")
-    hook_start = rules.index("- `hook`")
+    hook_start = rules.index("- `hooks`")
     rules = rules[:seg_start] + SEGMENTS_CLIPS.replace("{", "{{").replace("}", "}}") + "\n" + rules[hook_start:]
     rules = rules.replace("with source timestamps taken from the transcript", "with timeline timestamps taken from the transcript")
     head = head.replace("Turn the source clip into ONE Instagram Reel", "Edit the owner's clips into ONE Instagram Reel")
@@ -303,7 +327,7 @@ def build_prompt(*, instruction: str, info: MediaInfo, words: list[Word], interv
         return multi_brief(BRIEF).format(
             instruction=instruction.strip() or "A short, energetic reel of the best riding moments.",
             clips_section=clips_section(clips, words), max_seconds=max_seconds, revision=revision,
-            order_rule=order_rule, template=chosen,
+            order_rule=order_rule, opening=OPENING, template=chosen,
             shake=shake_note(_recordings(clips, shake)),
             music_rule=music_rule(uploaded_music, tracks or [], bar),
             schema=json.dumps(SCHEMA_EXAMPLE_CLIPS, ensure_ascii=False, indent=1),
@@ -313,7 +337,7 @@ def build_prompt(*, instruction: str, info: MediaInfo, words: list[Word], interv
         duration=info.duration, width=info.width, height=info.height, orientation=info.orientation,
         audio="yes" if info.has_audio else "no", interval=interval, transcript=as_timed_text(words),
         max_seconds=max_seconds, revision=revision, music_rule=music_rule(uploaded_music, tracks or [], bar),
-        order_rule=order_rule, template=chosen, shake=shake_note(_recordings(clips, shake)),
+        order_rule=order_rule, opening=OPENING, template=chosen, shake=shake_note(_recordings(clips, shake)),
         schema=json.dumps(SCHEMA_EXAMPLE, ensure_ascii=False, indent=1),
     )
 
@@ -333,7 +357,7 @@ def extract_json(text: str) -> dict:
 
 PLAN_SCHEMA = {
     "type": "object",
-    "required": ["segments", "framing", "hook", "captions", "caption_lines", "ig_caption", "hashtags", "summary"],
+    "required": ["segments", "framing", "hook", "hooks", "song_idea", "captions", "caption_lines", "ig_caption", "hashtags", "summary"],
     "properties": {
         "segments": {"type": "array", "minItems": 1, "items": {
             "type": "object", "required": ["start", "end"],
@@ -350,6 +374,7 @@ PLAN_SCHEMA = {
         "crop_focus": {"type": "number", "minimum": 0, "maximum": 1},
         "hook": {"type": "string"},
         "hook_seconds": {"type": "number"},
+        "hooks": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
         "captions": {"type": "boolean"},
         "caption_position": {"enum": ["bottom", "center"]},
         "caption_lines": {"type": "array", "items": {
@@ -358,6 +383,8 @@ PLAN_SCHEMA = {
         "original_volume": {"type": "number"},
         "music": {"type": "string"},
         "music_volume": {"type": "number"},
+        "song_idea": {"type": "object", "properties": {"mood": {"type": "string"}, "search": {"type": "string"},
+                                                       "track": {"type": "string"}}},
         "beat_sync": {"type": "boolean"},
         "drop_effect": {"enum": ["flash", "zoom", "none"]},
         "ig_caption": {"type": "string"},

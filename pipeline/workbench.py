@@ -180,10 +180,11 @@ def snapshot(job: Job, settings: config.Settings) -> dict:
         "outro_text": settings.brand.get("outro_text", "ונפגש בשבילים"), "handle": settings.brand.get("handle", ""),
         "music": {"choice": plan.music, "volume": plan.music_volume, "beat": plan.beat_sync,
                   "start": start or 0.0,
+                  "fixed": bool(pipeline.upload_info(job).get("instagram")),
                   "uploaded": (pipeline.upload_name(job) or "") if uploaded else None,
                   "tracks": [t.name for t in music_mod.library(settings.music_dir)]},
         "limits": {"max": settings.max_seconds, "min": plan_mod.MIN_REEL, "shot": plan_mod.MIN_SEGMENT,
-                   "teaser": plan_mod.TEASER_MAX, "hook": HOOK_MAX},
+                   "hashtags": plan_mod.HASHTAGS, "teaser": plan_mod.TEASER_MAX, "hook": HOOK_MAX},
         "proxy": {"key": proxy["key"], "windows": windows} if proxy else None,
     }
 

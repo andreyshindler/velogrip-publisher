@@ -86,7 +86,8 @@ class PublishTests(unittest.TestCase):
 
     def test_caption_limits(self):
         cap = publish.clean_caption("a " + " ".join(f"#t{i}" for i in range(40)))
-        self.assertEqual(cap.count("#"), 30)
+        self.assertEqual(cap, "a #t0 #t1 #t2 #t3 #t4")
+        self.assertEqual(publish.clean_caption("כיתוב #1\n\n#א #ב\n#ג #ד #ה סוף"), "כיתוב #1\n\n#א #ב\n#ג #ד סוף")
         self.assertEqual(len(publish.clean_caption("א" * 3000)), 2200)
 
 

@@ -6,8 +6,10 @@ wait until Instagram has processed the video → media_publish → read the perm
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,7 +21,8 @@ log = logging.getLogger(__name__)
 
 API_VERSION = "v25.0"
 CAPTION_LIMIT = 2200
-HASHTAG_LIMIT = 30
+HASHTAG_LIMIT = 5        # of the app since December 2025 (the API documentation still says 30)
+HASHTAG = re.compile(r"(?<!\S)#\w\S*")
 
 
 class PublishError(RuntimeError):
@@ -45,15 +48,11 @@ class IGConfig:
 
 
 def clean_caption(caption: str) -> str:
-    """Instagram limits: 2200 characters, 30 hashtags (extra hashtags are dropped)."""
-    words, tags = [], 0
-    for word in caption.split(" "):
-        if word.startswith("#"):
-            tags += 1
-            if tags > HASHTAG_LIMIT:
-                continue
-        words.append(word)
-    return " ".join(words).strip()[:CAPTION_LIMIT]
+    """Instagram limits: 2200 characters, 5 hashtags (the ones after them are dropped)."""
+    extra = list(HASHTAG.finditer(caption))[HASHTAG_LIMIT:]
+    for tag in reversed(extra):
+        caption = caption[:tag.start()].rstrip(" ") + caption[tag.end():]
+    return caption.strip()[:CAPTION_LIMIT]
 
 
 def _api(session: requests.Session, method: str, url: str, cfg: IGConfig, *, retries: int = 2, **kwargs) -> dict:
@@ -93,8 +92,9 @@ def account(cfg: IGConfig, session: requests.Session | None = None) -> dict:
 
 def publish_reel(cfg: IGConfig, video: Path, caption: str, *, progress: Callable[[str], None] | None = None,
                  poll_every: float = 10.0, max_wait: float = 15 * 60,
-                 session: requests.Session | None = None, cover: float | None = None) -> dict:
-    """Publish (cover: the second of the video to use as its picture) and return {"media_id", "permalink"}. Raises PublishError with a readable message."""
+                 session: requests.Session | None = None, cover: float | None = None, audio: dict | None = None) -> dict:
+    """Publish (cover: the second of the video to use as its picture; audio: a song of Instagram's that it adds to
+    the video, {"audio_id", "audio_volume", "video_volume"}, see ig_audio.py) and return {"media_id", "permalink"}. Raises PublishError with a readable message."""
     step = progress or (lambda _stage: None)
     s = session or requests.Session()
     size = video.stat().st_size
@@ -104,6 +104,8 @@ def publish_reel(cfg: IGConfig, video: Path, caption: str, *, progress: Callable
             "caption": clean_caption(caption), "share_to_feed": "true"}
     if cover is not None:
         data["thumb_offset"] = str(int(cover * 1000))       # milliseconds
+    if audio:
+        data["audio_configuration"] = json.dumps(audio)
     container = _api(s, "POST", f"{cfg.graph}/{cfg.user_id}/media", cfg, data=data)
     cid = container["id"]
 

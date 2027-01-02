@@ -6,6 +6,7 @@ import re
 import shutil
 from pathlib import Path
 from typing import Callable
+from urllib.parse import parse_qs, urlsplit
 
 from .media import PipelineError, run
 
@@ -85,4 +86,11 @@ def fetch_audio(url: str, dest_dir: Path, stem: str = ".incoming") -> tuple[Path
     if not files:
         raise PipelineError("yt-dlp finished but no audio was saved (too long, or not a song link?)")
     title = next((line.strip() for line in reversed(proc.stdout.splitlines()) if line.strip()), "")
-    return files[0], title
+    return files[0], link_title(url) or title
+
+
+def link_title(url: str) -> str:
+    """A download link that says the song's name (Pixabay: …/audio_5d43e65cb4.mp3?filename=calm-river-12345.mp3)."""
+    name = (parse_qs(urlsplit(url).query).get("filename") or [""])[0]
+    name = re.sub(r"\.\w{2,4}$", "", name)
+    return " ".join(re.sub(r"-\d{3,}$", "", name).replace("-", " ").replace("_", " ").split())[:60]

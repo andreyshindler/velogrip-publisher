@@ -198,6 +198,8 @@ function changes() {
   if (E.ask.trim()) add(1, "בקשה לעורך: " + E.ask.trim());
   return out;
 }
+const count = () => `${E.caption.length} מתוך ${D.caption_max}` + ((E.caption.match(/(^|\s)#[^\s#]/g) || []).length > D.limits.hashtags
+  ? ` · אינסטגרם מקבל עד ${D.limits.hashtags} האשטגים, השאר יימחקו` : "");
 const trackName = c => c === "" ? "בלי מוזיקה" : c === "uploaded" ? "השיר שלך" + (D.music.uploaded ? `: ${D.music.uploaded}` : "") : c;
 const startName = s => s === "loudest" ? "החלק הכי חזק" : clock(s);
 function problem() {
@@ -266,13 +268,13 @@ const VIEW = {
       <button data-track="${esc(c)}" class="${m.choice === c ? "go" : ""}" aria-pressed="${m.choice === c}">${m.choice === c ? "נבחר" : "בחר"}</button></div>`).join("")
       + (m.choice ? `<label for="volume">עוצמה: <span id="volumeNow">${Math.round(m.volume * 100)}%</span></label>
       <input type="range" id="volume" min="0" max="${m.volume > 1 ? 150 : 100}" step="5" value="${Math.round(m.volume * 100)}">
-      <label for="from">מאיפה בשיר: <span id="fromNow">${startName(m.start)}</span></label>
+      ${m.choice === "uploaded" && D.music.fixed ? `<p class="hint">שיר מאינסטגרם מתנגן תמיד מתחילתו.</p>` : `<label for="from">מאיפה בשיר: <span id="fromNow">${startName(m.start)}</span></label>
       <div class="from"><input type="range" id="from" min="0" max="${Math.max(30, Math.floor(lengths[m.choice] || 180) - 5)}" step="1" value="${m.start === "loudest" ? 0 : m.start}"><i id="songHead"></i></div>
       <div class="now"><button data-listen aria-label="${hearing === m.choice ? "עצור את השיר" : "נגן את השיר"}">${svg(hearing === m.choice ? "pause" : "play")}</button>
       <p><small>${hearing === m.choice ? "מתנגן עכשיו" : "עומד ב"}</small><b class="time" id="songNow"></b></p>
       <button data-jump="-5" aria-label="5 שניות אחורה">5−</button><button data-jump="5" aria-label="5 שניות קדימה">5+</button></div>
       <button class="wide" data-from-here>התחל את השיר מכאן: <b class="time" id="hereNow"></b></button>
-      <button class="wide" data-loudest>קח את החלק הכי חזק</button>
+      <button class="wide" data-loudest>קח את החלק הכי חזק</button>`}
       <button class="wide" data-beat aria-pressed="${m.beat}">חיתוכים לפי הקצב: ${m.beat ? "כן" : "לא"}</button>
       <p class="hint">כשזה פועל, שוטים בלי דיבור מקבלים אורך של תיבות מהשיר, והחיתוך נופל על הפעימה החזקה.</p>` : "")
       + `<p class="hint top">כאן שומעים את השיר לבד. בריל הוא נחלש מעצמו כשמדברים, וזה נשמע אחרי העדכון. שיר חדש: שלח אותו לבוט בצ'אט.</p>`;
@@ -287,7 +289,7 @@ const VIEW = {
       }).join("")}</div>`;
   },
   post: () => `<label for="post">הטקסט לאינסטגרם</label><textarea id="post" dir="auto" maxlength="${D.caption_max}">${esc(E.caption)}</textarea>
-    <p class="hint" id="count">${E.caption.length} מתוך ${D.caption_max}</p>
+    <p class="hint" id="count">${count()}</p>
     <button class="wide top x" data-delete>מחק את הריל</button>`,
 };
 function room(i) {                        // how far shot i can grow without taking another shot's footage
@@ -337,6 +339,7 @@ function songTime() {                     // while it plays: only the numbers an
   put("rowNow", clock(song.currentTime) + of(hearing));
   if (!$("songNow")) return;
   const now = songAt(), r = $("from");
+  if (!r) return;
   put("songNow", clock(now) + of(E.music.choice)); put("hereNow", clock(now));
   $("panel").querySelector("[data-from-here]").disabled = Math.floor(now) === E.music.start;
   $("songHead").style.setProperty("--at", Math.min(1, now / r.max));
@@ -548,7 +551,7 @@ document.addEventListener("input", e => {
   if (before) { past.push(before); before = null; }
   if (d.line !== undefined) { if (x.value.trim() === D.lines[d.line].text) delete E.lines[d.line]; else E.lines[d.line] = x.value; }
   else if (x.id === "hookText") { E.hook = x.value; if (t > 1) seek(0); }
-  else if (x.id === "post") { E.caption = x.value; $("count").textContent = `${x.value.length} מתוך ${D.caption_max}`; }
+  else if (x.id === "post") { E.caption = x.value; $("count").textContent = count(); }
   else if (x.id === "ask") E.ask = x.value;
   else if (x.id === "volume") { E.music.volume = +x.value / 100; $("volumeNow").textContent = x.value + "%"; }
   else if (x.id === "from") { E.music.start = +x.value; $("fromNow").textContent = clock(+x.value); }

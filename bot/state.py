@@ -30,6 +30,7 @@ class JobState:
     silent: bool | None = None         # nobody speaks in it: no transcription, no captions. None: as its pattern says
     board_message_id: int | None = None                # the storyboard waiting for approval
     cover: float | None = None         # second of the draft used as the reel's cover picture
+    no_music: bool = False             # the owner wants it without a song: do not suggest one again
     took: dict[str, float] = field(default_factory=dict)   # planning steps' seconds, for "made in"
 
     def save(self, jobs_dir: Path) -> None:

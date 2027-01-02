@@ -181,9 +181,6 @@ class Actions:
             job.write_json("plan.json", plan)
             task = bot.Task(job_id, state.chat_id, "revise", feedback=ask)
         elif review:
-            if bot.take_waiting_music(app, job):
-                plan["music"], plan["music_start"] = bot.music_lib.UPLOADED, None
-                await app.bot.send_message(state.chat_id, texts.MUSIC_INTO_REEL)
             job.write_json("plan.json", plan)
             task = bot.Task(job_id, state.chat_id, "render", cover=cover)
         else:

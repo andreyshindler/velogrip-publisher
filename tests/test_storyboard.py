@@ -20,7 +20,9 @@ SEGMENTS = [{"start": 40, "end": 42, "teaser": True}, {"start": 1, "end": 8, "ca
             {"start": 20, "end": 26, "badge": "check"}]
 
 
-class Storyboard(unittest.IsolatedAsyncioTestCase):
+class ReelCase(unittest.IsolatedAsyncioTestCase):
+    """A running bot against fake Telegram, with the slow parts of the pipeline replaced."""
+
     async def asyncSetUp(self):
         self.fake = FakeServices.start()
         self.tmp = tempfile.TemporaryDirectory()
@@ -120,7 +122,7 @@ class Storyboard(unittest.IsolatedAsyncioTestCase):
         return fields
 
     def press(self, fields, prefix, suffix=""):
-        data = [b["callback_data"] for row in json.loads(fields["reply_markup"])["inline_keyboard"] for b in row]
+        data = [b["callback_data"] for b in self.buttons(fields) if "callback_data" in b]
         found = next(d for d in data if d.startswith(prefix) and d.endswith(suffix))
         self.fake.press(OWNER, found, fields["_mid"])
 
@@ -137,7 +139,8 @@ class Storyboard(unittest.IsolatedAsyncioTestCase):
         await asyncio.to_thread(self.fake.choose, OWNER, template, mark)
         return await self.board(mark)
 
-    # ---- tests
+
+class Storyboard(ReelCase):
     async def test_template_board_then_render(self):
         board = await self.new_board("lesson")
         self.assertEqual((self.drafts[0]["template"], self.drafts[0]["order"], self.drafts[0]["plan_only"]),
@@ -356,7 +359,7 @@ class Storyboard(unittest.IsolatedAsyncioTestCase):
         asked = await self.said("איזו תבנית", mark)
         job = self.state()[0]
         kept = lambda: json.loads(job.joinpath("music_upload.json").read_text())
-        self.assertEqual(kept(), {"name": "Flow", "start": 80.0})
+        self.assertEqual(kept(), {"name": "Flow", "start": 80.0, "waiting": True})
         self.assertIn("איזה חלק מהשיר", self.labels(asked))
         self.fake.press(OWNER, where.replace("mcut", "mpt") + ":30", got["_mid"])   # the song's old buttons
         await self.said("נבחר: מ-0:30", mark)
@@ -417,42 +420,6 @@ class Storyboard(unittest.IsolatedAsyncioTestCase):
             self.press(confirm, "yes:")
             await self.said("פורסם", mark)
         self.assertEqual(publish.call_args.kwargs["cover"], 12.0)
-
-    async def test_a_song_sent_while_reviewing_goes_into_this_reel(self):
-        board = await self.new_board()
-        song = self.clip.with_name("song.mp3")
-        song.write_bytes(b"ID3 song")
-        mark = len(self.fake.calls)
-        self.fake.send_audio(OWNER, song)
-        said = await self.said("ייכנס לריל שבהכנה", mark)
-        self.assertIn("✅ לרנדר", said["text"])
-        self.press(board, "sb:", ":ok")
-        await self.said("השיר נכנס לריל הזה", mark)
-        await self.video(mark)
-        self.assertEqual(self.drafts[-1]["plan_override"]["music"], "uploaded")
-        self.assertTrue((self.state()[0] / "music_upload.mp3").exists())
-
-    async def test_a_song_kept_for_the_next_reel_stays_out_of_this_one(self):
-        board = await self.new_board()
-        song = self.clip.with_name("song.mp3")
-        song.write_bytes(b"ID3 song")
-        mark = len(self.fake.calls)
-        self.fake.send_audio(OWNER, song)
-        asked = await self.said("ייכנס לריל שבהכנה", mark)
-        self.press(asked, "mk")
-        await self.said("לריל הבא שתשלח", mark)
-        self.press(board, "sb:", ":ok")
-        await self.video(mark)
-        self.assertNotIn("music", self.drafts[-1]["plan_override"])
-        job = self.state()[0]
-        self.assertFalse((job / "music_upload.mp3").exists())
-
-        mark = len(self.fake.calls)                       # … and the next video gets it
-        self.fake.send_video(OWNER, self.clip)
-        await asyncio.to_thread(self.fake.choose, OWNER, "free", mark)
-        await self.board(mark)
-        newest = max((p for p in self.jobs.iterdir() if p.is_dir()), key=lambda p: (p / "music_upload.mp3").exists())
-        self.assertTrue((newest / "music_upload.mp3").exists())
 
     async def test_upload_reminder_is_pinned_once(self):
         def pins():
