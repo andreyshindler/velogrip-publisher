@@ -2,7 +2,8 @@
 
 `hear` is what a reel uses: a small model (listen.py) hears the beats and which of them open a bar, and the
 loudness tells where the song drops. `snap` then makes the shots as long as one unit of the song (a bar, two
-bars, half a bar) where the footage allows it, with the cuts on the strong beats.
+bars, half a bar) where the footage allows it, with the cuts on the strong beats. A shot with a moment of action
+(a landing) shows its footage a little earlier or later, so that the moment falls on a strong beat inside it.
 
 `find` is the spare way when the model cannot run: beats only, no bars. No audio library: ffmpeg splits the
 track into four frequency bands, and a beat is a moment where a band suddenly gets louder, at a steady distance
@@ -287,6 +288,10 @@ SHORTEST = 0.8            # seconds: no unit shorter than this
 LONGER = 1.25             # adding footage nobody chose counts more than leaving some out
 OFF_GRID, WEAK = 0.75, 1.5 # of a unit: what a strong beat off the grid and any other beat cost
 KEEP = 0.6                # a shot keeps at least this share of its length
+LEAD, TAIL = 0.4, 0.3      # seconds of a shot before and after its action, at least
+MIDDLE, PLAIN, MISSED = 0.5, 0.8, 1.5  # of a unit: an action in the middle of a bar, on another beat, on none
+LONGEST = 4.5             # a shot is not made longer than this to have a strong beat inside it
+EXTRA = 0.15              # of the reel: how much longer such shots may make it
 APART = 0.06              # between two shots of the same footage: closer ones are joined when a plan is read
 
 
@@ -332,6 +337,30 @@ def _moved(plan: EditPlan, n: int, by: float, words: Sequence[Word], source_dura
     return None
 
 
+def _with_action(plan: EditPlan, n: int, length: float, at: float, words: Sequence[Word],
+                 source_duration: float) -> Segment | None:
+    """Shot n `length` reel seconds long with its action `at` seconds after its start, or None when the footage
+    does not reach that far, other shots show it, or someone speaks there (a voice over other pictures may)."""
+    s = plan.segments[n]
+    footage = (length - s.freeze) * s.speed
+    if footage < max(MIN_SEGMENT, KEEP * s.length) or (s.teaser and footage > TEASER_MAX):
+        return None
+    if not LEAD <= at <= length - s.freeze - TAIL:
+        return None
+    first = round(s.action - at * s.speed, 3)
+    if s.picture is not None:
+        edges = [0.0, *plan.cuts, source_duration]
+        lo = max(c for c in edges if c <= s.picture + 0.05)
+        hi = min(c for c in edges if c >= s.picture + s.length - 0.05)
+        fits = abs(footage - s.length) <= ON_BEAT and lo <= first and first + s.length <= hi
+        return replace(s, picture=first) if fits else None
+    last = round(first + footage, 3)
+    lo, hi = _room(plan, n, source_duration)
+    if first < lo or last > hi or not (s.mute or _quiet(words, min(first, s.start), max(last, s.end))):
+        return None
+    return replace(s, start=first, end=last)
+
+
 def _unit(plan: EditPlan, music: Music) -> float:
     """How long a shot should be: half a bar, one, two or four, whichever is nearest to the planned shots."""
     shots = [s.reel_length for s in plan.segments[:len(plan.segments) - (0 if plan.outro else 1)]]
@@ -357,7 +386,10 @@ def snap(plan: EditPlan, music: Music, words: Sequence[Word], *, source_duration
 
     With bars, a cut goes to the song's own grid (see _unit) up to half a unit away; another strong beat, and
     after it any other beat, only when that keeps the reel nearer to its planned length. Without bars, or when
-    the owner timed the shots, a cut goes to the nearest beat, at most half a second away."""
+    the owner timed the shots, a cut goes to the nearest beat, at most half a second away.
+
+    The action of a shot goes to a strong beat inside the shot, which may become a bar longer for it (EXTRA); else
+    to the middle of the bar or another beat. The picture moves under the music then, the cuts stay."""
     cuts = len(plan.segments) - (0 if plan.outro else 1)        # the sign-off card starts with a cut too
     planned = [end for _, _, end in plan.timeline()]
     halves = {round((a + b) / 2, 3) for a, b in zip(music.beats, music.beats[1:]) if b - a > SLOW}
@@ -374,6 +406,9 @@ def snap(plan: EditPlan, music: Music, words: Sequence[Word], *, source_duration
     beats = sorted(worth)
     on = opens = 0
     at = 0.0
+    spare = EXTRA * plan.duration
+    grid = _grid(music, unit) if unit else []
+    middles = set(_grid(music, music.bar / 2)) if unit else set()
 
     def wishes(cut: float, n: int) -> list[float]:
         """Where this cut may go, best first: near the planned time, so small moves do not add up."""
@@ -382,11 +417,59 @@ def snap(plan: EditPlan, music: Music, words: Sequence[Word], *, source_duration
         def cost(b: float) -> float:
             off = abs(b - planned[n]) * (LONGER if b > planned[n] else 1)
             return (off * off / unit if unit else off) + worth[b]      # a little off is fine, a lot is not
-        return sorted(near, key=cost)
+        return [(cost(b), b) for b in sorted(near, key=cost)]
 
-    for n in range(cuts):
-        cut = at + plan.segments[n].reel_length
-        for to in wishes(cut, n):
+    def aim(shot: Segment) -> float | None:
+        return shot.hit if plan.hand_timed else shot.aim
+
+    def spots(shot: Segment, to: float) -> list[tuple[float, float]]:
+        """Where the action of a shot from `at` to `to` may hit: (what it costs, the beat)."""
+        found = []
+        for b in music.beats:
+            if at + LEAD <= b <= to - shot.freeze - TAIL:
+                far = abs(b - at - aim(shot))
+                kind = 0.0 if b in music.bars else MIDDLE if b in middles else PLAIN
+                if unit:
+                    found.append((kind * unit + 0.1 * far - (0.25 * unit if b == music.drop else 0), b))
+                elif far <= MAX_SHIFT:
+                    found.append((far - (BETWEEN if b in music.bars else 0), b))
+        return found
+
+    for n in range(len(plan.segments)):
+        shot = plan.segments[n]
+        cut = at + shot.reel_length
+        last = n >= cuts                                     # the reel ends there: no cut to move
+        ends = [(by / 2, cut - by) for by in (0.0, 0.25, 0.5)] if last else wishes(cut, n)   # it may end earlier
+        if aim(shot) is not None:
+            longer = 0.0
+            if unit and not last:                            # room for a strong beat inside the shot
+                inside = next((b for b in music.bars if b >= at + LEAD), None)
+                end = next((b for b in grid if inside is not None and b >= inside + TAIL + shot.freeze), None)
+                if end is not None and 0.1 < end - cut <= spare and end - at <= LONGEST:
+                    longer = end - cut
+                    planned[n:] = [t + longer for t in planned[n:]]
+                    ends = wishes(end, n)
+            tries = sorted((cost + extra, to, b) for cost, to in ends for extra, b in spots(shot, to)
+                           if to <= cut or plan.duration + to - cut <= max_seconds)
+            best = next((c for c, *_ in tries), 0.0) + (MISSED * unit if unit else MAX_SHIFT)
+            for cost, to, b in tries:
+                new = _with_action(plan, n, to - at, b - at, words, source_duration) if cost <= best else None
+                if new:
+                    plan.segments[n] = new
+                    if not last:
+                        on += 1
+                        opens += any(abs(to - t) < 0.001 for t in music.bars)
+                    break
+            else:
+                new = None
+            gained = plan.segments[n].reel_length - shot.reel_length
+            if longer and gained < longer - 0.1:             # it did not work out: back to the planned times
+                planned[n:] = [t - longer for t in planned[n:]]
+            spare -= max(0.0, gained) if longer else 0.0
+            if new:
+                at += new.reel_length
+                continue
+        for _, to in [] if last else wishes(cut, n):
             by = to - cut
             if by > 0 and plan.duration + by > max_seconds:
                 continue
@@ -398,6 +481,13 @@ def snap(plan: EditPlan, music: Music, words: Sequence[Word], *, source_duration
                 break
         at += plan.segments[n].reel_length
     return on, cuts, opens
+
+
+def actions_on(plan: EditPlan, music: Music) -> tuple[int, int]:
+    """(moments of action on a beat, of them on a strong one)."""
+    times = [start + shot.hit for shot, start, _ in plan.timeline() if shot.hit is not None]
+    near = lambda beats: sum(any(abs(t - b) <= ON_BEAT for b in beats) for t in times)
+    return near(music.beats), near(music.bars)
 
 
 def mark_drop(plan: EditPlan, drop: float | None) -> bool:

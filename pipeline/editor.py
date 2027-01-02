@@ -20,7 +20,7 @@ from .transcribe import Word, as_timed_text
 log = logging.getLogger(__name__)
 
 SCHEMA_EXAMPLE = {
-    "segments": [{"start": 4.2, "end": 9.8}, {"start": 15.0, "end": 21.5, "transition": "zoom"}],
+    "segments": [{"start": 4.2, "end": 9.8}, {"start": 15.0, "end": 18.5, "action": 16.9, "transition": "zoom"}],
     "framing": "crop",
     "crop_focus": 0.5,
     "hook": "ככה עוברים מדרגה",
@@ -80,6 +80,7 @@ a single Russian word inside a Hebrew sentence stays in Hebrew letters.
 - `music_volume` 0–1.5: the music's level where nobody speaks (0.5 = normal, 0.8 = loud for action-only clips); it is lowered automatically under speech, so explanations stay clear.
 - `beat_sync`: leave it out. With music, cuts without speech around them are moved to the song's strong \
 beats for you (by up to half a bar): never work out beats yourself. false only if the owner does not want that.
+- `action` (per segment): in every segment without speech that shows a real moment of action, the time it hits: the landing of a jump or a drop, the wheel coming down after a hop, the deepest lean of a turn. Your best estimate from the frames is enough: it is measured to the frame afterwards, and the picture is moved so that it falls on a strong beat of the music. Only a moment you can see in the grid or between two of its frames; with `picture` it is the time in that picture. Leave it out where nothing special happens: most segments have none.
 - `drop_effect`: leave it out. When the song has a clear drop, the shot that starts there gets a white flash. \
 "zoom" or "none" only if the owner asks for that.
 - `ig_caption`: Instagram caption in Hebrew, 1–3 short sentences, warm and direct, at most one emoji, may \
@@ -111,7 +112,7 @@ Reply with ONLY one JSON object (no prose, no code fence), with these keys (add 
 
 SCHEMA_EXAMPLE_CLIPS = {**SCHEMA_EXAMPLE, "segments": [{"start": 41.2, "end": 43.0, "focus": 0.6},
                                                      {"start": 3.0, "end": 9.5},
-                                                     {"start": 22.4, "end": 25.1, "transition": "zoom"}]}
+                                                     {"start": 22.4, "end": 25.9, "action": 24.2, "transition": "zoom"}]}
 
 
 def multi_brief(brief: str) -> str:
@@ -189,7 +190,9 @@ def music_rule(uploaded: bool, tracks: list[str], bar: float = 0.0) -> str:
         if bar:
             short, long = (bar / 2, bar) if bar >= 2.8 else (bar, 2 * bar) if bar >= 1.4 else (2 * bar, 4 * bar)
             parts.append(f"The cuts will sit on this track's bars, so plan every shot without speech about {short:.1f} s "
-                         f"long ({long:.1f} s for a longer one), with footage worth showing for half a second more on both sides.")
+                         f"long ({long:.1f} s for a longer one), with footage worth showing for half a second more on both sides. "
+                         f"Plan a shot with an `action` {max(long, 2 * bar) if 2 * bar <= 4.5 else long:.1f} s long with the "
+                         "action near its middle when the footage around it is good, so that a strong beat falls inside the shot.")
     if tracks:
         names = ", ".join(json.dumps(t, ensure_ascii=False) for t in tracks)
         parts.append(f"music library (pick by name, the name says the mood): {names}. "
@@ -342,7 +345,7 @@ PLAN_SCHEMA = {
                            "arrow": {"type": "object", "properties": {"x": {"type": "number"},
                                                                       "y": {"type": "number"}}},
                            "badge": {"enum": ["", "cross", "check"]}, "card": {"type": "string"},
-                           "stabilize": {"enum": ["auto", "on", "off"]}}}},
+                           "stabilize": {"enum": ["auto", "on", "off"]}, "action": {"type": "number"}}}},
         "framing": {"enum": ["crop", "fit"]},
         "crop_focus": {"type": "number", "minimum": 0, "maximum": 1},
         "hook": {"type": "string"},

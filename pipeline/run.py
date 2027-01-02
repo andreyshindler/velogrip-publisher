@@ -22,7 +22,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
 
-from . import beats, compose, config, download, editor, media, memory, render, transcribe
+from . import actions, beats, compose, config, download, editor, media, memory, render, transcribe
 from . import music as music_mod
 from . import plan as plan_mod
 from .jobs import Job, temporary_job
@@ -323,10 +323,13 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
         start = plan.music_start
         if start is None and plan.music == music_mod.UPLOADED:
             start = upload_start(job)                    # a time sent with the track ("1:20")
-        synced = cuts_on_beat(plan, track, start, words, info.duration, max_seconds)
+        footage = [(offset, i.duration, name) for offset, i, name in _sources(meta)]
+        synced = cuts_on_beat(plan, track, start, words, info.duration, max_seconds,
+                              lambda times: actions.find(job.path, settings, footage, times))
         music_from = synced.start
     job.write_json("plan.json", plan.to_dict())
     on_beat = {"on_beat": (synced.on, synced.cuts), "strong": synced.strong,
+               "hits": synced.hits, "hits_strong": synced.hits_strong,
                "drop": synced.drop if beats.mark_drop(plan, synced.drop) else None}      # not in the plan
     t_plan = time.monotonic()
     if plan_only:
@@ -403,13 +406,16 @@ class Synced:
     cuts: int = 0
     strong: int = 0                   # of them on the beat that opens a bar
     drop: float | None = None         # where the song drops, in reel time
+    hits: int = 0                     # moments of action (landings) on a beat
+    hits_strong: int = 0              # of them on the beat that opens a bar
 
 
 def cuts_on_beat(plan: EditPlan, track: Path, asked: float | str | None, words: list, source_duration: float,
-                 max_seconds: float) -> Synced:
+                 max_seconds: float, locate: Callable[[list[float]], list[float | None]] | None = None) -> Synced:
     """Starts the music on a strong beat and moves the plan's cuts to the song's beats. Nothing moves when the
     owner does not want it or the music has no clear beat. Shots that were already fitted to this part of this
-    track stay as they are: the owner may have approved them."""
+    track stay as they are: the owner may have approved them.
+    locate: the editor's rough times of the action → the exact ones (actions.find)."""
     if not plan.beat_sync or len(plan.segments) < 2:
         plan.fitted = None
         return Synced(music_mod.resolve_start(track, asked, plan.duration))
@@ -438,10 +444,17 @@ def cuts_on_beat(plan: EditPlan, track: Path, asked: float | str | None, words: 
         return Synced(start)
     shift = beats.first_bar(music, start)
     music = music.moved(-shift)
+    moments = [s for s in plan.segments if s.aim is not None] if locate else []
+    for shot, exact in zip(moments, locate([s.action for s in moments]) if moments else []):
+        shot.action = exact
     on, cuts, strong = beats.snap(plan, music, words, source_duration=source_duration, max_seconds=max_seconds)
     log.info("%d of %d cuts are on a beat, %d of them on a strong one; the music starts at %.2f s", on, cuts, strong,
              start + shift)
-    synced = Synced(round(start + shift, 3), on, cuts, strong, music.drop)
+    hits, hits_strong = beats.actions_on(plan, music) if moments else (0, 0)
+    if moments:
+        log.info("%d of %d action moments found to the frame, %d of them on a beat, %d on a strong one",
+                 sum(s.action is not None for s in moments), len(moments), hits, hits_strong)
+    synced = Synced(round(start + shift, 3), on, cuts, strong, music.drop, hits, hits_strong)
     plan.fitted = {"song": song, "shots": shots(), "result": asdict(synced)}
     return synced
 

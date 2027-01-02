@@ -209,6 +209,11 @@ def draft_text(state: JobState, result: dict) -> str:
             summary += "\n" + texts.DRAFT_BEAT.format(on=on, cuts=cuts)
             if strong:
                 summary += texts.DRAFT_STRONG.format(strong=strong)
+        if result.get("hits"):
+            hits, strong = result["hits"], result.get("hits_strong") or 0
+            summary += "\n" + (texts.DRAFT_HIT if hits == 1 else texts.DRAFT_HITS.format(hits=hits))
+            if strong:
+                summary += (texts.DRAFT_HIT_STRONG if hits == 1 else texts.DRAFT_STRONG.format(strong=strong))
         if result.get("drop"):
             summary += "\n" + texts.DRAFT_DROP.format(at=at_time(result["drop"]))
     if result.get("speech"):

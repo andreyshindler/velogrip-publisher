@@ -209,6 +209,12 @@ def timeline_audio(clips: Sequence[tuple[Path, float, bool]], wav: Path) -> None
                "-c:a", "pcm_s16le", wav], timeout=20 * 60)
 
 
+def sampled(interval: float) -> str:
+    """A filter that gives the picture of every `interval` seconds, from 0. Rounded up: fps alone shows at each
+    time the picture of half an interval later, so the editor's times were that much too early."""
+    return f"fps=1/{interval:.6f}:start_time=0:round=up"
+
+
 def contact_sheet(src: Path, out: Path, duration: float, max_frames: int = 30, columns: int = 5, *,
                   offset: float = 0.0, tag: str = "", shake: Path | None = None) -> float:
     """A grid of frames with their timestamps, so the editor can see the footage. Returns the interval.
@@ -221,7 +227,7 @@ def contact_sheet(src: Path, out: Path, duration: float, max_frames: int = 30, c
     stamp = f"%{{pts\\:hms\\:{offset:.3f}}}" if offset else "%{pts\\:hms}"
     label = (f"drawtext=fontfile={LABEL_FONT}:text='{tag}{stamp}':x=8:y=8:fontsize=26:"
              "fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=6")
-    vf = (f"fps=1/{interval},scale={cell}:{cell}:force_original_aspect_ratio=decrease,"
+    vf = (f"{sampled(interval)},scale={cell}:{cell}:force_original_aspect_ratio=decrease,"
           f"pad={cell}:{cell}:(ow-iw)/2:(oh-ih)/2:color=0x202020,{label},"
           f"tile={columns}x{rows}:padding=4:margin=4:color=0x000000")
     if shake is not None:
@@ -240,6 +246,16 @@ def contact_sheet(src: Path, out: Path, duration: float, max_frames: int = 30, c
     run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", src, "-vf", vf, "-frames:v", "1",
          "-q:v", "4", out])
     return interval
+
+
+def strip(src: Path, out: Path, start: float, seconds: float, fps: int, columns: int) -> None:
+    """Every moment of a short piece of footage: numbered frames, `fps` a second, frame n at start + n / fps."""
+    count = max(1, int(seconds * fps) + 1)
+    vf = (f"{sampled(1 / fps)},scale=300:300:force_original_aspect_ratio=decrease,"
+          f"drawtext=fontfile={LABEL_FONT}:text='%{{n}}':x=5:y=5:fontsize=30:fontcolor=yellow:box=1:"
+          f"boxcolor=black@0.7:boxborderw=5,tile={columns}x{math.ceil(count / columns)}:padding=4:color=0x000000")
+    run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-ss", f"{max(0.0, start):.3f}", "-t", f"{seconds + 1 / fps:.3f}",
+         "-i", src, "-an", "-vf", vf, "-frames:v", "1", "-q:v", "4", out])
 
 
 SHAKE_FPS, SHAKE_WIDTH = 15, 270       # enough to measure shake, and cheap

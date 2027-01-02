@@ -2,16 +2,18 @@
 
 import array
 import importlib.util
+import json
 import math
 import random
 import shutil
+import subprocess
 import tempfile
 import unittest
 import wave
 from pathlib import Path
 from unittest import mock
 
-from pipeline import beats, editor, media, music, plan as plan_mod, run as pipeline_run
+from pipeline import actions, beats, editor, media, music, plan as plan_mod, run as pipeline_run
 from pipeline.beats import Music
 from pipeline.plan import EditPlan, Segment
 from pipeline.transcribe import Word
@@ -243,6 +245,162 @@ class Bars(unittest.TestCase):
         self.assertIsNone(beats._drop(bars, [quiet] * 120 + [loud] * 8 + [quiet] * 112, 2.5, 20), "one hit")
 
 
+class Action(unittest.TestCase):
+    """The moment of action inside a shot falls on a strong beat."""
+
+    def snap(self, segments, music=None, words=(), source=300.0, limit=60.0, **more):
+        plan, music = EditPlan(segments=segments, **more), music or four_four()
+        result = beats.snap(plan, music, list(words), source_duration=source, max_seconds=limit)
+        return plan, result, beats.actions_on(plan, music)
+
+    def hits(self, plan):
+        return [round(start + s.hit, 2) for s, start, _ in plan.timeline() if s.hit is not None]
+
+    def test_the_picture_moves_under_the_music(self):
+        plan, result, on = self.snap([Segment(10, 12), Segment(20, 24, action=21.5), Segment(30, 32), Segment(40, 42)])
+        self.assertEqual((result, on, self.hits(plan)), ((3, 3, 3), (1, 1), [4.0]))
+        self.assertEqual((plan.segments[1].start, plan.segments[1].end), (19.5, 23.5))
+
+    def test_a_short_shot_gets_a_bar_more(self):
+        shots = [Segment(10 * i, 10 * i + 2) for i in range(1, 9)]
+        shots[2].action = 31.2
+        plan, result, on = self.snap(shots)
+        self.assertEqual((result[2], on), (7, (1, 1)))
+        self.assertEqual([round(s.length, 1) for s in plan.segments], [2, 2, 4, 2, 2, 2, 2, 2])
+
+    def test_only_a_few_shots_get_longer(self):
+        plan, _, on = self.snap([Segment(10 * i, 10 * i + 2, action=10 * i + 1.2) for i in range(1, 9)])
+        self.assertLessEqual(plan.duration, 16 * 1.15 + 0.1)
+        self.assertEqual(on[0], 8, "the others hit the middle of their bar")
+
+    def test_the_last_shot_keeps_its_length(self):
+        plan, _, on = self.snap([Segment(10, 12), Segment(20, 24, action=21.7)])
+        self.assertEqual((on, plan.segments[1].length, self.hits(plan)), ((1, 1), 4.0, [4.0]))
+        plan, _, on = self.snap([Segment(10, 12), Segment(20, 24, action=22.3)], source=24.1)
+        self.assertEqual((on, plan.segments[1].length), ((1, 1), 3.75), "or ends a little earlier, at the clip's end")
+
+    def test_a_moment_just_outside_its_shot(self):
+        plan, _, on = self.snap([Segment(10, 12), Segment(20, 24, action=24.6), Segment(30, 32), Segment(40, 42)])
+        self.assertEqual((on, self.hits(plan), plan.segments[1].start), ((1, 1), [4.0], 22.6))
+        plan, _, on = self.snap([Segment(10, 12), Segment(20, 24, action=24.6), Segment(30, 32)], hand_timed=True)
+        self.assertEqual((on, plan.segments[1].start), ((0, 0), 20), "the owner left it out")
+
+    def test_slow_motion(self):
+        plan, _, on = self.snap([Segment(10, 12), Segment(20, 22, speed=0.5, action=20.8), Segment(30, 32),
+                                 Segment(40, 42)])
+        self.assertEqual((on, self.hits(plan), plan.segments[1].reel_length), ((1, 1), [4.0], 4.0))
+        self.assertEqual(plan.segments[1].start, 19.8)
+
+    def test_speech_is_not_moved_but_the_pictures_over_it_are(self):
+        talk = [Word(20.5, 23.0, "מילה")]
+        plan, _, on = self.snap([Segment(10, 12), Segment(20, 24, action=21.5), Segment(30, 32)], words=talk)
+        self.assertEqual((plan.segments[1].start, on), (20, (1, 0)), "on a beat by chance only")
+        plan, _, on = self.snap([Segment(10, 12), Segment(20, 24, picture=50, action=51.4), Segment(30, 32)], words=talk)
+        self.assertEqual((plan.segments[1].start, plan.segments[1].picture, on), (20, 49.4, (1, 1)))
+
+    def test_stays_in_its_clip_and_out_of_other_shots(self):
+        shots = [Segment(20.3, 24.3, action=21.8), Segment(24.5, 26.5), Segment(40, 42)]
+        plan, _, _ = self.snap(shots, cuts=[20.0, 30.0])
+        self.assertGreaterEqual(plan.segments[0].start, 20.0)
+        self.assertLess(plan.segments[0].end, plan.segments[1].start)
+
+    def test_shots_the_owner_timed_move_half_a_second_at_most(self):
+        plan, _, on = self.snap([Segment(10, 12), Segment(20, 24, action=21.2), Segment(30, 32)], hand_timed=True)
+        self.assertEqual((plan.segments[1].length, on[0]), (4, 1))
+        self.assertLessEqual(abs(plan.segments[1].start - 20), 0.5)
+
+    def test_random_plans(self):
+        rnd = random.Random(3)
+        for _ in range(300):
+            at, shots, words = 0.0, [], []
+            for _ in range(rnd.randint(2, 12)):
+                at += rnd.uniform(0.1, 3)
+                long = rnd.uniform(0.8, 5)
+                shot = Segment(round(at, 3), round(at + long, 3), speed=rnd.choice([1, 1, 1, 0.5]))
+                kind = rnd.random()
+                if kind < 0.5:
+                    shot.action = round(at + rnd.uniform(0, long), 3)
+                elif kind < 0.7 and shot.speed == 1:
+                    words.append(Word(at + 0.1, at + long - 0.1, "מילה"))
+                shots.append(shot)
+                at += long
+            tune = four_four(rnd.uniform(0.3, 0.9), first=rnd.randint(0, 3))
+            limit = sum(s.reel_length for s in shots) + 3
+            plan, _, on = self.snap(shots, tune, words, source=at + 1, limit=limit)
+            done = plan.segments
+            self.assertLessEqual(plan.duration, limit + 0.01)
+            self.assertTrue(0 <= done[0].start and done[-1].end <= at + 1)
+            self.assertTrue(all(a.end + 0.05 < b.start for a, b in zip(done, done[1:])))
+            for w in words:
+                self.assertTrue(any(s.start <= w.start and w.end <= s.end for s in done))
+
+    def test_reading_a_plan(self):
+        raw = {"segments": [{"start": 0, "end": 4, "action": 2.5}, {"start": 5, "end": 8, "action": "soon"},
+                            {"start": 9, "end": 12, "action": 99}, {"start": 13, "end": 16, "action": 20}]}
+        plan = plan_mod.from_dict(raw, source_duration=30, max_seconds=60)
+        self.assertEqual([s.action for s in plan.segments], [2.5, None, None, 20])
+        self.assertEqual([s.hit for s in plan.segments], [2.5, None, None, None], "20 is not in the shot")
+        joined = plan_mod.from_dict({"segments": [{"start": 0, "end": 2}, {"start": 2, "end": 4, "action": 3}]},
+                                    source_duration=30, max_seconds=60)
+        self.assertEqual([(s.start, s.end, s.hit) for s in joined.segments], [(0, 4, 3)])
+
+
+class Looking(unittest.TestCase):
+    """actions.find: the exact moment from a strip of frames."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.settings = mock.Mock(editor="claude")
+        self.strip = mock.patch.object(media, "strip").start()
+        self.ask = mock.patch.object(editor, "ask_claude").start()
+        self.addCleanup(mock.patch.stopall)
+        self.clips = [(0.0, 10.0, "a.mp4"), (10.0, 8.0, "b.mp4")]
+
+    def find(self, *times):
+        return actions.find(self.dir, self.settings, self.clips, list(times))
+
+    def test_once_for_every_moment(self):
+        self.ask.return_value = ({"moments": [{"strip": 1, "frame": 6}, {"strip": 2, "frame": None}]}, {})
+        self.assertEqual(self.find(3.0, 17.8), [2.5, None])
+        self.assertEqual([c.args[0].name for c in self.strip.call_args_list], ["a.mp4", "b.mp4"])
+        self.assertEqual(self.strip.call_args_list[1].args[2], 6.0, "the strip stays inside the clip")
+        self.assertEqual(self.find(3.0, 17.8, 2.5), [2.5, None, 2.5])
+        self.assertEqual(self.ask.call_count, 1, "asked once; the exact time is known too")
+
+    def test_nonsense_and_failures_are_no_moments(self):
+        self.ask.return_value = ({"moments": [{"strip": 1, "frame": 400}, {"strip": 9, "frame": 1}, 5]}, {})
+        self.assertEqual(self.find(3.0), [None])
+        self.ask.side_effect = media.PipelineError("no tokens left")
+        with self.assertLogs("pipeline.actions", "WARNING"):
+            self.assertEqual(self.find(6.0), [None])
+        self.assertEqual(len(json.loads((self.dir / "actions.json").read_text())), 1, "a failure is tried again")
+        self.settings.editor = "auto"
+        self.ask.reset_mock()
+        self.assertEqual((self.find(8.0), self.ask.call_count), ([None], 0))
+
+    def test_no_memory_waits_like_every_step(self):
+        self.ask.side_effect = media.MemoryShort("full")
+        with self.assertRaises(media.MemoryShort):
+            self.find(3.0)
+
+
+@unittest.skipUnless(FFMPEG, "ffmpeg is missing")
+class SampledPictures(unittest.TestCase):
+    def test_a_picture_shows_its_own_time(self):
+        """A grey level that grows with time: what is seen at every time written on the editor's grid."""
+        for interval in (1.0, 2.5, 1 / 12):
+            raw = subprocess.run(
+                ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=black:s=16x16:r=30:d=8,format=gray,"
+                 "geq=lum='T*30'", "-vf", media.sampled(interval), "-pix_fmt", "gray", "-f", "rawvideo", "-"],
+                capture_output=True, check=True).stdout
+            seen = [raw[i * 256] / 30 for i in range(len(raw) // 256)]
+            wanted = [n * interval for n in range(1 + int(7.9 / interval))]
+            self.assertIn(len(seen) - len(wanted), (0, 1, 2))
+            for t, time in zip(seen, wanted):
+                self.assertAlmostEqual(t, time, delta=0.07)
+
+
 class OnTheSong(unittest.TestCase):
     """run.cuts_on_beat: the start of the music, and shots that were fitted before."""
 
@@ -266,6 +424,19 @@ class OnTheSong(unittest.TestCase):
         synced = self.fit(plan)
         self.assertEqual(synced, pipeline_run.Synced(20.5, 3, 3, 3, 6.0))
         self.assertEqual([s.length for s in plan.segments[:3]], [2.0, 2.0, 2.0])
+
+    def test_the_action_is_looked_for_once(self):
+        plan = EditPlan(segments=[Segment(10, 12), Segment(20, 24, action=21), Segment(30, 32)])
+        locate = mock.Mock(return_value=[21.5])
+        fit = lambda p: pipeline_run.cuts_on_beat(p, self.track, 20.0, [], 100, 60, locate)
+        synced = fit(plan)
+        self.assertEqual((synced.hits, synced.hits_strong, plan.segments[1].action), (1, 1, 21.5))
+        again = plan_mod.from_dict(plan.to_dict(), source_duration=100, max_seconds=60)
+        self.assertEqual(fit(again), synced)
+        locate.assert_called_once_with([21])
+        plan = EditPlan(segments=[Segment(10, 12), Segment(20, 24, action=21), Segment(30, 32)])
+        locate.return_value = [None]
+        self.assertEqual((fit(plan).hits, plan.segments[1].action), (0, None), "not found: left out")
 
     def test_approved_shots_stay(self):
         plan = self.plan()

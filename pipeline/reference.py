@@ -162,12 +162,13 @@ def frame_sheets(src: Path, out_dir: Path, info: MediaInfo, interval: float) -> 
              "fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=5")
     frames = max(1, math.ceil(info.duration / interval))
     rows = min(ROWS, math.ceil(frames / COLUMNS))       # a short clip: no empty rows
-    vf = (f"fps=1/{interval},scale={CELL_WIDTH}:{height}:force_original_aspect_ratio=decrease,"
+    vf = (f"{media.sampled(interval)},scale={CELL_WIDTH}:{height}:force_original_aspect_ratio=decrease,"
           f"pad={CELL_WIDTH}:{height}:(ow-iw)/2:(oh-ih)/2:color=0x202020,{label},"
           f"tile={COLUMNS}x{rows}:padding=4:margin=4:color=0x000000")
     for old in out_dir.glob("sheet_*.jpg"):
         old.unlink()
     run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", src, "-vf", vf, "-q:v", "3",
+         "-frames:v", str(math.ceil(frames / (COLUMNS * ROWS))),
          "-start_number", "1", out_dir / "sheet_%02d.jpg"], timeout=10 * 60)
     sheets = sorted(out_dir.glob("sheet_*.jpg"))
     if not sheets:

@@ -14,6 +14,7 @@ MIN_SEGMENT = 0.6
 TEASER_MAX = 2.5      # seconds of silent action that may open the reel before the story
 OUTRO_SECONDS = 1.8   # the sign-off card: the last frame held, no sound
 MAX_FREEZE = 2.0
+NEAR = 1.5            # seconds: how far outside its shot a moment of action may be and still belong to it
 # "sent": as filmed (sorted by source time, only the teaser first); "editor": the editor's order;
 # "manual": the owner's order from the storyboard
 ORDERS = ("sent", "editor", "manual")
@@ -38,6 +39,23 @@ class Segment:
     card: str = ""                 # a short takeaway on screen
     arrow: list[float] | None = None   # [x, y] fractions of the source picture to point at
     stabilize: bool = False        # take the camera shake out (crops a little)
+    action: float | None = None    # when the action hits (a landing), in the time of the picture that is shown
+
+    @property
+    def seen(self) -> float:
+        """The source time of the first picture."""
+        return self.start if self.picture is None else self.picture
+
+    @property
+    def hit(self) -> float | None:
+        """When the action hits, in reel seconds from the start of the shot; None when the shot does not show it."""
+        return self.aim if self.aim is not None and 0 <= self.aim <= self.length / self.speed else None
+
+    @property
+    def aim(self) -> float | None:
+        """The same, also when the moment is just outside the shot, which can then show its footage a bit later."""
+        at = None if self.action is None else self.action - self.seen
+        return None if at is None or not -NEAR <= at <= self.length + NEAR else at / self.speed
 
     @property
     def length(self) -> float:
@@ -199,6 +217,7 @@ def _in_order(segs: list[Segment], cuts: list[float]) -> list[Segment]:
         if (prev and prev.plain and s.plain and abs(prev.end - s.start) <= 0.05 and prev.focus == s.focus
                 and s.transition == "cut" and not _at_cut(s.start, cuts)):
             prev.end = s.end
+            prev.action = s.action if prev.action is None else prev.action
         else:
             taken.append(s)
     return taken
@@ -215,6 +234,7 @@ def _as_filmed(segs: list[Segment], cuts: list[float]) -> list[Segment]:
         if (prev and prev.plain and s.plain and prev.focus == s.focus and not _at_cut(s.start, cuts)
                 and (s.start < prev.end or (s.start <= prev.end + 0.05 and s.transition == "cut"))):
             prev.end = max(prev.end, s.end)
+            prev.action = s.action if prev.action is None else prev.action
             continue
         if prev and s.start < prev.end:
             if s.end - prev.end < MIN_SEGMENT:
@@ -253,10 +273,14 @@ def _segment(item: Any, source_duration: float) -> Segment | None:
     else:
         arrow = None
     badge = item.get("badge") if item.get("badge") in BADGES else ""
+    action = item.get("action")
+    if isinstance(action, bool) or not isinstance(action, (int, float)) or not 0 <= action <= source_duration:
+        action = None
     return Segment(round(start, 3), round(end, 3), focus, transition, teaser, speed,
                    round(_num(item.get("freeze"), 0.0, 0.0, MAX_FREEZE), 2), picture, badge,
                    str(item.get("card") or "").strip()[:40], arrow,
-                   item.get("stabilize") is True and arrow is None)      # an arrow needs the picture where it was
+                   item.get("stabilize") is True and arrow is None,      # an arrow needs the picture where it was
+                   None if action is None else round(action, 3))
 
 
 def from_dict(data: dict, *, source_duration: float, max_seconds: float, keep_order: bool = False) -> EditPlan:

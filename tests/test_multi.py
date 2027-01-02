@@ -99,6 +99,8 @@ class Brief(unittest.TestCase):
         self.assertNotIn("contact.jpg`", p)
         self.assertIn('"focus": 0.6', p)
         self.assertIn('"transition": "zoom"', p)
+        self.assertIn('"action": 24.2', p)
+        self.assertIn('the time it hits', p)
         self.assertIn("never two in a row", p)
         self.assertIn("ריל 20 שניות", p)
 
