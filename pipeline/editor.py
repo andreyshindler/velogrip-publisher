@@ -78,8 +78,10 @@ a single Russian word inside a Hebrew sentence stays in Hebrew letters.
 - `original_volume` 0–2 (1 = unchanged).
 - `music`: {music_rule}
 - `music_volume` 0–1.5: the music's level where nobody speaks (0.5 = normal, 0.8 = loud for action-only clips); it is lowered automatically under speech, so explanations stay clear.
-- `beat_sync`: leave it out. With music, cuts without speech around them are moved to the nearest beat for \
-you (by half a second at most): never work out beats yourself. false only if the owner does not want that.
+- `beat_sync`: leave it out. With music, cuts without speech around them are moved to the song's strong \
+beats for you (by up to half a bar): never work out beats yourself. false only if the owner does not want that.
+- `drop_effect`: leave it out. When the song has a clear drop, the shot that starts there gets a white flash. \
+"zoom" or "none" only if the owner asks for that.
 - `ig_caption`: Instagram caption in Hebrew, 1–3 short sentences, warm and direct, at most one emoji, may \
 end with a soft call to book a lesson. No phone numbers, links or prices unless the instruction gives them.
 - `hashtags`: 5–10, Hebrew and English mixed.
@@ -178,12 +180,16 @@ No captions (`captions`: false, `caption_lines`: []). If there are voices in the
 """
 
 
-def music_rule(uploaded: bool, tracks: list[str]) -> str:
-    """What the editor may put in `music`, given what is available."""
+def music_rule(uploaded: bool, tracks: list[str], bar: float = 0.0) -> str:
+    """What the editor may put in `music`, given what is available. bar: seconds a bar of the sent track lasts."""
     parts = []
     if uploaded:
         parts.append('the owner sent a track for this reel: "uploaded" — use it unless the instruction or '
                      'feedback asks for no music or for a library track.')
+        if bar:
+            short, long = (bar / 2, bar) if bar >= 2.8 else (bar, 2 * bar) if bar >= 1.4 else (2 * bar, 4 * bar)
+            parts.append(f"The cuts will sit on this track's bars, so plan every shot without speech about {short:.1f} s "
+                         f"long ({long:.1f} s for a longer one), with footage worth showing for half a second more on both sides.")
     if tracks:
         names = ", ".join(json.dumps(t, ensure_ascii=False) for t in tracks)
         parts.append(f"music library (pick by name, the name says the mood): {names}. "
@@ -280,14 +286,15 @@ def build_prompt(*, instruction: str, info: MediaInfo, words: list[Word], interv
                  uploaded_music: bool = False, tracks: list[str] | None = None,
                  clips: list[dict] | None = None, order: str = "sent", template: str = "",
                  pattern: str = "", language: str = "", also: Sequence[str] = (),
-                 shake: Sequence[float] | None = None, silent: bool = False) -> str:
+                 shake: Sequence[float] | None = None, silent: bool = False, bar: float = 0.0) -> str:
     order_rule = ORDER_EDITOR if order == "editor" else ORDER_SENT
     chosen = templates.brief(template, pattern)
     chosen = f"\n## The pattern the owner chose\n{chosen}\n" if chosen else ""
     chosen = (SILENT_NOTE if silent else language_note(clips, language, also)) + chosen
     revision = ""
     if previous is not None:
-        revision = REVISION.format(previous=json.dumps(previous.to_dict(), ensure_ascii=False),
+        known = {k: v for k, v in previous.to_dict().items() if k not in ("fitted", "hand_timed")}
+        revision = REVISION.format(previous=json.dumps(known, ensure_ascii=False),
                                    feedback=feedback or "(none)")
     if clips:
         return multi_brief(BRIEF).format(
@@ -295,14 +302,14 @@ def build_prompt(*, instruction: str, info: MediaInfo, words: list[Word], interv
             clips_section=clips_section(clips, words), max_seconds=max_seconds, revision=revision,
             order_rule=order_rule, template=chosen,
             shake=shake_note(_recordings(clips, shake)),
-            music_rule=music_rule(uploaded_music, tracks or []),
+            music_rule=music_rule(uploaded_music, tracks or [], bar),
             schema=json.dumps(SCHEMA_EXAMPLE_CLIPS, ensure_ascii=False, indent=1),
         )
     return BRIEF.format(
         instruction=instruction.strip() or "A short, energetic reel of the best riding moments.",
         duration=info.duration, width=info.width, height=info.height, orientation=info.orientation,
         audio="yes" if info.has_audio else "no", interval=interval, transcript=as_timed_text(words),
-        max_seconds=max_seconds, revision=revision, music_rule=music_rule(uploaded_music, tracks or []),
+        max_seconds=max_seconds, revision=revision, music_rule=music_rule(uploaded_music, tracks or [], bar),
         order_rule=order_rule, template=chosen, shake=shake_note(_recordings(clips, shake)),
         schema=json.dumps(SCHEMA_EXAMPLE, ensure_ascii=False, indent=1),
     )
@@ -349,6 +356,7 @@ PLAN_SCHEMA = {
         "music": {"type": "string"},
         "music_volume": {"type": "number"},
         "beat_sync": {"type": "boolean"},
+        "drop_effect": {"enum": ["flash", "zoom", "none"]},
         "ig_caption": {"type": "string"},
         "hashtags": {"type": "array", "items": {"type": "string"}},
         "summary": {"type": "string"},
@@ -391,7 +399,7 @@ def make_plan(*, job_dir: Path, settings: Settings, instruction: str, info: Medi
               feedback: str = "", uploaded_music: bool = False, tracks: list[str] | None = None,
               clips: list[dict] | None = None, order: str = "sent", template: str = "",
               pattern: str = "", language: str = "", also: Sequence[str] = (),
-              shake: Sequence[float] | None = None, silent: bool = False) -> EditPlan:
+              shake: Sequence[float] | None = None, silent: bool = False, bar: float = 0.0) -> EditPlan:
     cuts = [c["offset"] for c in clips or []][1:]
     if settings.editor != "claude":
         target = previous.duration if previous else min(max_seconds, 30.0)
@@ -411,7 +419,7 @@ def make_plan(*, job_dir: Path, settings: Settings, instruction: str, info: Medi
                           max_seconds=max_seconds, previous=previous, feedback=feedback,
                           uploaded_music=uploaded_music, tracks=tracks, clips=clips, order=order,
                           template=template, pattern=pattern, language=language, also=also, shake=shake,
-                          silent=silent)
+                          silent=silent, bar=bar)
     note = vocab.editor_note()
     if note:
         prompt += "\n\n" + note

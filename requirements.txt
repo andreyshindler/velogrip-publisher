@@ -2,4 +2,6 @@ yt-dlp[curl-cffi]==2026.12.12   # curl-cffi: --impersonate for sites behind Clou
 requests==2.34.2
 python-telegram-bot[job-queue]==22.8
 tzdata==2026.6
+numpy==2.6.0                    # listen.py: the beats and bars of the music
+onnxruntime==1.32.0             # runs the beat model (assets/beat_this)
 aiohttp==3.14.5                 # the edit screen's web server

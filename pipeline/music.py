@@ -172,15 +172,15 @@ def previews(src: Path, folder: Path, duration: float) -> list[Preview]:
 
 
 def prepare_track(src: Path, out: Path, *, duration: float, level: float,
-                  speech: Sequence[tuple[float, float]], start: float = 0.0) -> Path:
+                  speech: Sequence[tuple[float, float]], start: float = 0.0, fade_in: float = 0.4) -> Path:
     """The music bed for the reel, exactly `duration` long, from `start` s into the track (looping
-    from the top when it runs out), as AAC in out (.m4a)."""
+    from the top when it runs out), as AAC in out (.m4a). fade_in: short when it starts on a beat."""
     fade_out = min(1.5, duration / 3)
     expr = volume_expression(level, speech)
     af = (f"aresample=48000,loudnorm=I={LOUDNESS}:TP=-1.5:LRA=11,aresample=48000,"
           f"atrim={start:.3f}:{start + duration:.3f},asetpts=PTS-STARTPTS,"
           f"volume='{expr}':eval=frame,"
-          f"afade=t=in:st=0:d=0.4,afade=t=out:st={max(0.0, duration - fade_out):.3f}:d={fade_out:.3f}")
+          f"afade=t=in:st=0:d={fade_in:.3f},afade=t=out:st={max(0.0, duration - fade_out):.3f}:d={fade_out:.3f}")
     run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-stream_loop", "-1", "-i", src, "-vn", "-sn",
          "-af", af, "-t", f"{duration:.3f}", "-ac", "2", "-c:a", "aac", "-b:a", "192k", out], timeout=10 * 60)
     return out

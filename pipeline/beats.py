@@ -1,23 +1,30 @@
-"""Cuts on the beat of the music: where the beats of a track are, and moving a plan's cuts onto them.
+"""Cuts on the beat of the music: where the beats and bars of a track are, and moving a plan's cuts onto them.
 
-No audio library: ffmpeg splits the track into four frequency bands, and the rest is a few sums. A beat is a
-moment where a band suddenly gets louder, at a steady distance from the others. First the tempo (the distance
-at which the sudden changes repeat), then the best chain of beats at about that distance.
+`hear` is what a reel uses: a small model (listen.py) hears the beats and which of them open a bar, and the
+loudness tells where the song drops. `snap` then makes the shots as long as one unit of the song (a bar, two
+bars, half a bar) where the footage allows it, with the cuts on the strong beats.
+
+`find` is the spare way when the model cannot run: beats only, no bars. No audio library: ffmpeg splits the
+track into four frequency bands, and a beat is a moment where a band suddenly gets louder, at a steady distance
+from the others.
 """
 
 from __future__ import annotations
 
 import array
+import json
 import logging
 import math
+import statistics
 import sys
 import tempfile
 from bisect import bisect_left
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Sequence
 
-from .media import run
+from . import memory
+from .media import MemoryShort, PipelineError, run
 from .plan import MAX_FREEZE, MIN_SEGMENT, TEASER_MAX, EditPlan, Segment
 from .transcribe import Word
 
@@ -140,11 +147,145 @@ def find(src: Path, start: float, seconds: float) -> list[float]:
     return found
 
 
+# ------------------------------------------------------------------------------- beats, bars and the drop
+LISTEN = 15.0             # seconds heard at a time: whole ones, so a little longer reel hears the same beats
+EVEN = 0.6                # share of the beats that must come at the song's own distance
+BAR_SURE = 0.25           # how much surer the model must be of the strong beats than of the others
+CHANGE = 1.5              # a bar may start elsewhere from here on (a cut in the song): what that costs
+DROP_ALL, DROP_BASS = 4.0, 7.0   # dB the music (or its bass) must jump, two bars against the two before
+DROP_FROM, DROP_LEFT = 2.5, 1.5  # no drop this close to the start and to the end of the reel
+
+
+@dataclass
+class Music:
+    """A piece of a track, in seconds from where the reel starts in it."""
+    beats: list[float] = field(default_factory=list)
+    bars: list[float] = field(default_factory=list)      # the strong beats; [] when none stand out
+    drop: float | None = None
+
+    @property
+    def bar(self) -> float:
+        """Seconds a bar lasts (0 without bars)."""
+        return statistics.median(b - a for a, b in zip(self.bars, self.bars[1:])) if len(self.bars) > 2 else 0.0
+
+    def moved(self, by: float) -> "Music":
+        return Music([round(t + by, 3) for t in self.beats], [round(t + by, 3) for t in self.bars],
+                     None if self.drop is None else round(self.drop + by, 3))
+
+
+def _steady(heard: Sequence[Sequence[float]]) -> list[tuple[float, float]]:
+    """(beat, how sure a bar starts there), with single missed beats filled in; [] without a steady rhythm."""
+    if len(heard) < 8:
+        return []
+    usual = statistics.median(b[0] - a[0] for a, b in zip(heard, heard[1:]))
+    out: list[tuple[float, float]] = []
+    even = 0
+    for (a, sure), (b, _) in zip(heard, heard[1:]):
+        out.append((a, sure))
+        gap = (b - a) / usual
+        even += abs(gap - 1) < 0.12
+        whole = round(gap)
+        if 2 <= whole <= 4 and abs(gap - whole) < 0.25:
+            out += [(a + (b - a) * k / whole, 0.0) for k in range(1, whole)]
+    out.append((heard[-1][0], heard[-1][1]))
+    return out if even / (len(heard) - 1) >= EVEN else []
+
+
+def _bars(beats: Sequence[tuple[float, float]]) -> list[float]:
+    """The beats that open a bar: every fourth (or third), from where the model is surest of them."""
+    best: tuple[float, list[float]] = (0.0, [])
+    for size, bonus in ((4, 0.08), (3, 0.0)):
+        score, way = [0.0] * size, []
+        for i, (_, sure) in enumerate(beats):
+            top = max(range(size), key=score.__getitem__)
+            way.append([k if score[k] >= score[top] - CHANGE else top for k in range(size)])
+            score = [score[w] - (CHANGE if w != k else 0) for k, w in enumerate(way[-1])]
+            score[i % size] += sure
+        k = max(range(size), key=score.__getitem__)
+        opens = []
+        for i in range(len(beats) - 1, -1, -1):
+            if i % size == k:
+                opens.append(i)
+            k = way[i][k]
+        chosen = set(opens)
+        rest = [sure for i, (_, sure) in enumerate(beats) if i not in chosen]
+        if len(chosen) > 2 and rest:
+            clear = statistics.fmean(beats[i][1] for i in chosen) - statistics.fmean(rest)
+            if clear >= BAR_SURE and clear + bonus > best[0]:
+                best = (clear + bonus, [beats[i][0] for i in sorted(chosen)])
+    return best[1]
+
+
+def _drop(bars: Sequence[float], levels: Sequence[Sequence[float]], lo: float, hi: float) -> float | None:
+    """The bar between lo and hi where the music comes in hardest, when that is a real jump."""
+    def loud(a: float, b: float, which: int) -> float:
+        part = levels[max(0, round(a * 10)):max(0, round(b * 10))]
+        return 10 * math.log10(statistics.fmean(10 ** (v[which] / 10) for v in part)) if part else -90.0
+
+    best, found = 0.0, None
+    for i in range(2, len(bars) - 2):
+        if not lo <= bars[i] <= hi:
+            continue
+        before, after = (bars[i - 2], bars[i]), (bars[i], bars[i + 2])
+        whole, bass = (loud(*after, n) - loud(*before, n) for n in (0, 1))
+        each = min(loud(bars[k], bars[k + 1], 0) for k in (i, i + 1)) - loud(*before, 0)    # not one loud hit
+        jump = max(whole / DROP_ALL, bass / DROP_BASS if whole > 1 else 0.0)
+        if jump >= 1 and each > 1 and jump > best:
+            best, found = jump, bars[i]
+    return found
+
+
+def _listen(src: Path, start: float, seconds: float) -> dict:
+    with tempfile.TemporaryDirectory() as folder, memory.room(memory.LISTEN, "listening to the music"):
+        sound = Path(folder) / "music.raw"
+        run(["ffmpeg", "-nostdin", "-v", "error", "-stream_loop", "-1", "-i", src, "-vn", "-sn", "-af",
+             f"aresample=48000,atrim={start:.3f}:{start + seconds:.3f},asetpts=PTS-STARTPTS,aresample=22050",
+             "-t", f"{seconds:.3f}", "-ac", "1", "-c:a", "pcm_f32le", "-f", "f32le", sound], timeout=5 * 60)
+        out = run([sys.executable, "-m", "pipeline.listen", sound], cwd=Path(__file__).resolve().parent.parent,
+                  timeout=3 * 60).stdout
+    return json.loads(out)
+
+
+def hear(src: Path, start: float, seconds: float) -> Music:
+    """What `seconds` of the track from `start` sound like; the song starts over when it runs out."""
+    early = min(start, 2 * LISTEN / 10)                    # also what comes just before: for the first bar
+    begin = start - early
+    length = LISTEN * math.ceil((early + seconds + 8) / LISTEN)
+    try:
+        heard = _listen(src, begin, length)
+    except (PipelineError, ValueError) as exc:             # also no memory: the simple way needs little
+        log.warning("the beat model did not run, beats only: %s", exc)
+        return Music(beats=find(src, start, seconds + MAX_SHIFT)) if seconds >= MIN_MUSIC else Music()
+    beats = _steady(heard["beats"])
+    if not beats:                                          # the model is unsure: the simple way, with its bars
+        near = lambda t: max((sure for b, sure in heard["beats"] if abs(b - t) < 0.07), default=0.0)
+        beats = [(t, near(t)) for t in find(src, begin, length)]
+    bars = _bars(beats)
+    drop = _drop(bars, heard["levels"], early + DROP_FROM, early + seconds - DROP_LEFT)
+    music = Music([t for t, _ in beats], bars, drop).moved(-early)
+    if not beats:
+        log.info("music: no steady beat")
+    else:
+        pace = 60 / statistics.median(b - a for a, b in zip(music.beats, music.beats[1:]))
+        log.info("music: %.0f beats a minute, %s, %s", pace, f"a bar every {music.bar:.2f} s" if bars else "no clear bars",
+                 "no drop" if music.drop is None else f"drop at {music.drop:.1f} s")
+    return music
+
+
+def first_bar(music: Music, start: float) -> float:
+    """How much later (or earlier) in the track the reel should start, to open on a strong beat."""
+    far = music.bar * (0.55 if start else 1)               # from the top of the song there is only later
+    return min((t for t in music.bars if -start <= t and abs(t) <= far), key=abs, default=0.0)
+
+
 # ------------------------------------------------------------------------------- moving the cuts
 MAX_SHIFT = 0.5           # seconds a cut may move
 ON_BEAT = 0.02            # closer than this is on the beat (a frame is 0.033)
 QUIET = 0.25              # no word may be this close to footage that is added or taken away
 SLOW, BETWEEN = 0.7, 0.15 # beats further apart: halfway counts too, as if it were this much further away
+SHORTEST = 0.8            # seconds: no unit shorter than this
+LONGER = 1.25             # adding footage nobody chose counts more than leaving some out
+OFF_GRID, WEAK = 0.75, 1.5 # of a unit: what a strong beat off the grid and any other beat cost
 KEEP = 0.6                # a shot keeps at least this share of its length
 APART = 0.06              # between two shots of the same footage: closer ones are joined when a plan is read
 
@@ -191,30 +332,80 @@ def _moved(plan: EditPlan, n: int, by: float, words: Sequence[Word], source_dura
     return None
 
 
-def snap(plan: EditPlan, beats: Sequence[float], words: Sequence[Word], *, source_duration: float,
-         max_seconds: float) -> tuple[int, int]:
-    """Move the plan's cuts to the nearest beat, one after the other, by making the shot before each cut a
-    little longer or shorter. Speech is never touched. → (cuts on a beat, cuts in the reel)."""
+def _unit(plan: EditPlan, music: Music) -> float:
+    """How long a shot should be: half a bar, one, two or four, whichever is nearest to the planned shots."""
+    shots = [s.reel_length for s in plan.segments[:len(plan.segments) - (0 if plan.outro else 1)]]
+    usual = statistics.median(shots)
+    even = round(music.bar / statistics.median(b - a for a, b in zip(music.beats, music.beats[1:]))) % 2 == 0
+    units = [music.bar * k for k in ((0.5,) if even else ()) + (1, 2, 4)]
+    return min([u for u in units if u >= SHORTEST] or units[-1:], key=lambda u: abs(math.log(u / usual)))
+
+
+def _grid(music: Music, unit: float) -> list[float]:
+    """The moments a cut belongs on: strong beats a unit apart, counted from the one that opens the reel."""
+    bars = [t for t in music.bars if t > -0.1]
+    if unit < 0.75 * music.bar:                          # and the beat in the middle of each bar
+        middle = [min(music.beats, key=lambda t: abs(t - (a + b) / 2)) for a, b in zip(bars, bars[1:])]
+        return sorted({*bars, *middle})
+    return bars[::max(1, round(unit / music.bar))]
+
+
+def snap(plan: EditPlan, music: Music, words: Sequence[Word], *, source_duration: float,
+         max_seconds: float) -> tuple[int, int, int]:
+    """Move the plan's cuts to the music, one after the other, by making the shot before each cut a little
+    longer or shorter. Speech is never touched. → (cuts on a beat, cuts in the reel, cuts on a strong beat).
+
+    With bars, a cut goes to the song's own grid (see _unit) up to half a unit away; another strong beat, and
+    after it any other beat, only when that keeps the reel nearer to its planned length. Without bars, or when
+    the owner timed the shots, a cut goes to the nearest beat, at most half a second away."""
     cuts = len(plan.segments) - (0 if plan.outro else 1)        # the sign-off card starts with a cut too
     planned = [end for _, _, end in plan.timeline()]
-    halves = {round((a + b) / 2, 3) for a, b in zip(beats, beats[1:]) if b - a > SLOW}
-    beats = sorted([*beats, *halves])
-    on, at = 0, 0.0
+    halves = {round((a + b) / 2, 3) for a, b in zip(music.beats, music.beats[1:]) if b - a > SLOW}
+    worth = {b: BETWEEN for b in halves} | {b: 0.0 for b in music.beats}      # beat → what choosing it costs
+    reach = dict.fromkeys(worth, MAX_SHIFT)
+    unit = 0.0
+    if music.bar and cuts and not plan.hand_timed:
+        unit = _unit(plan, music)
+        worth = {b: cost + WEAK * unit for b, cost in worth.items()}
+        for cost, times in ((OFF_GRID * unit, _grid(music, music.bar / 2)), (0.0, _grid(music, unit)),
+                            (-unit / 4, [music.drop] if music.drop is not None else [])):
+            worth.update(dict.fromkeys(times, cost))
+            reach.update(dict.fromkeys(times, max(MAX_SHIFT, unit / 2 + 0.01)))
+    beats = sorted(worth)
+    on = opens = 0
+    at = 0.0
+
+    def wishes(cut: float, n: int) -> list[float]:
+        """Where this cut may go, best first: near the planned time, so small moves do not add up."""
+        near = beats[bisect_left(beats, cut - max(reach.values(), default=0)):]
+        near = [b for b in near[:40] if abs(b - cut) <= reach[b]]
+        def cost(b: float) -> float:
+            off = abs(b - planned[n]) * (LONGER if b > planned[n] else 1)
+            return (off * off / unit if unit else off) + worth[b]      # a little off is fine, a lot is not
+        return sorted(near, key=cost)
+
     for n in range(cuts):
         cut = at + plan.segments[n].reel_length
-        i = bisect_left(beats, cut)
-        near = sorted((b for b in beats[max(0, i - 2):i + 2] if abs(b - cut) <= MAX_SHIFT),
-                      key=lambda b: abs(b - planned[n]) + (BETWEEN if b in halves else 0))
-        for by in (b - cut for b in near):         # nearest to the planned time, so small moves do not add up
-            if abs(by) <= ON_BEAT:
-                on += 1
-                break
+        for to in wishes(cut, n):
+            by = to - cut
             if by > 0 and plan.duration + by > max_seconds:
                 continue
-            new = _moved(plan, n, by, words, source_duration)
+            new = plan.segments[n] if abs(by) <= ON_BEAT else _moved(plan, n, by, words, source_duration)
             if new:
                 plan.segments[n] = new
                 on += 1
+                opens += any(abs(to - b) < 0.001 for b in music.bars)
                 break
         at += plan.segments[n].reel_length
-    return on, cuts
+    return on, cuts, opens
+
+
+def mark_drop(plan: EditPlan, drop: float | None) -> bool:
+    """The shot that starts where the song drops starts with the plan's effect for it, when it has none."""
+    if drop is None or plan.drop_effect not in ("flash", "zoom"):
+        return False
+    for shot, start, _ in plan.timeline()[1:]:
+        if abs(start - drop) <= 0.05 and shot.transition == "cut":
+            shot.transition = plan.drop_effect
+            return True
+    return False

@@ -134,6 +134,9 @@ class Workbench(unittest.TestCase):
         self.assertEqual(plan["segments"][0]["badge"], "check")
         again = plan_mod.from_dict(plan, source_duration=60, max_seconds=90)          # what the draft does with it
         self.assertEqual([s.start for s in again.segments], [20, 1])
+        self.assertTrue(again.hand_timed, "the music may move the owner's cuts only a little")
+        plan, _, _ = self.apply(shots=self.shots(2, 1))
+        self.assertFalse(plan["hand_timed"], "another order only")
 
     def test_fixed_caption_keeps_the_others_and_their_times(self):
         plan, changed, fixes = self.apply(lines={"0": "מבט קדימה  תמיד!", "2": ""})

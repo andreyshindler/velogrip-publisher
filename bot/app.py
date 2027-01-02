@@ -205,7 +205,12 @@ def draft_text(state: JobState, result: dict) -> str:
         summary = f"{summary}\n{texts.DRAFT_MUSIC.format(name=result['music'], part=part)}".strip()
         on, cuts = result.get("on_beat") or (0, 0)
         if on:
+            strong = result.get("strong") or 0
             summary += "\n" + texts.DRAFT_BEAT.format(on=on, cuts=cuts)
+            if strong:
+                summary += texts.DRAFT_STRONG.format(strong=strong)
+        if result.get("drop"):
+            summary += "\n" + texts.DRAFT_DROP.format(at=at_time(result["drop"]))
     if result.get("speech"):
         summary = f"{summary}\n{result['speech']}".strip()
     head = texts.DRAFT.format(rev=rev, duration=result.get("duration", 0), made=made,

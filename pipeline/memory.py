@@ -23,6 +23,7 @@ SPEECH = 1100       # whisper large-v3-turbo
 LANGUAGE = 300      # whisper base: which language each sentence is in
 EDITOR = 500        # Claude Code (an estimate)
 CUT = 500           # ffmpeg
+LISTEN = 500        # the beat model (listen.py)
 RENDER = 500        # headless Chrome, then ffmpeg
 MARGIN = 400        # stays free for everything else on the server
 SETTLE = 20.0       # seconds until a step that just started has taken its memory

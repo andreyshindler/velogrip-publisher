@@ -17,7 +17,7 @@ import logging
 import shutil
 import sys
 import time
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
@@ -304,31 +304,34 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
         plan = plan_mod.from_dict(plan_override, source_duration=info.duration, max_seconds=max_seconds,
                                   keep_order=bool(clips))
     else:
+        bar = song_bar(uploaded, music_mod.resolve_start(uploaded, upload_start(job), 30.0)) if uploaded else 0.0
         plan = editor.make_plan(job_dir=job.path, settings=settings, instruction=instruction, info=info,
                                 words=words, interval=meta["contact_interval"], max_seconds=max_seconds,
                                 previous=previous if feedback else None, feedback=feedback,
                                 uploaded_music=uploaded is not None, tracks=tracks, clips=clips,
                                 order=resolve_order(order, meta, words), template=template, pattern=pattern,
                                 language=meta.get("language", ""), also=meta.get("also", []),
-                                shake=meta.get("shake"), silent=bool(meta.get("silent")))
+                                shake=meta.get("shake"), silent=bool(meta.get("silent")), bar=bar)
     quiet_effects(plan, words)
     if plan_override is None and previous is not None and plan.music == previous.music and plan.music_start is None:
         plan.music_start = previous.music_start          # a re-edit keeps the chosen part of the same track
     track, track_name = pick_music(plan, uploaded, settings, upload_name(job))
     if not track:
         plan.music, plan.music_start = "", None
-    music_from, on_beat = 0.0, (0, 0)
+    music_from, synced = 0.0, Synced()
     if track:
         start = plan.music_start
         if start is None and plan.music == music_mod.UPLOADED:
             start = upload_start(job)                    # a time sent with the track ("1:20")
-        music_from = music_mod.resolve_start(track, start, plan.duration)
-        on_beat = cuts_on_beat(plan, track, music_from, words, info.duration, max_seconds)
+        synced = cuts_on_beat(plan, track, start, words, info.duration, max_seconds)
+        music_from = synced.start
     job.write_json("plan.json", plan.to_dict())
+    on_beat = {"on_beat": (synced.on, synced.cuts), "strong": synced.strong,
+               "drop": synced.drop if beats.mark_drop(plan, synced.drop) else None}      # not in the plan
     t_plan = time.monotonic()
     if plan_only:
         return {"job": job.id, "plan_only": True, "duration": round(plan.duration, 1), "summary": plan.summary,
-                "music": track_name, "on_beat": on_beat, "segments": [asdict(s) for s in plan.segments]}
+                "music": track_name, **on_beat, "segments": [asdict(s) for s in plan.segments]}
 
     progress("cut")
     inputs, pieces = cut_list(job, meta, plan)
@@ -343,7 +346,8 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
         if info.has_audio and plan.original_volume > 0.05:   # duck only under speech that is heard
             speech = [piece for w in words for piece in plan.map_span(w.start, w.end)]
         bed = music_mod.prepare_track(track, job.file("music.m4a"), duration=duration, level=plan.music_volume,
-                                      speech=music_mod.speech_spans(speech), start=music_from)
+                                      speech=music_mod.speech_spans(speech), start=music_from,
+                                      fade_in=0.05 if synced.strong else 0.4)
     project = job.file("hf")
     overlay = settings.render_mode != "full"
     compose.write_project(project, plan=plan, words=words, edit_mp4=job.file("edit.mp4"), duration=duration,
@@ -382,7 +386,7 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
         "summary": plan.summary,
         "music": track_name,
         "music_from": round(music_from, 1),
-        "on_beat": on_beat,
+        **on_beat,
         "segments": [asdict(s) for s in plan.segments],
         "timing": {"plan": round(t_plan - t0, 1), "cut+compose": round(t_render - t_plan, 1),
                    "render": round(time.monotonic() - t_render, 1)},
@@ -391,24 +395,64 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
     return summary
 
 
-def cuts_on_beat(plan: EditPlan, track: Path, music_from: float, words: list, source_duration: float,
-                 max_seconds: float) -> tuple[int, int]:
-    """Moves the plan's cuts to the music's beats → (cuts on a beat, cuts in the reel); (0, 0) when the owner
-    does not want it or the music has no clear beat."""
+@dataclass
+class Synced:
+    """How a plan's cuts sit on its music."""
+    start: float = 0.0                # where the music starts in the track, on a strong beat when there is one
+    on: int = 0                       # cuts on a beat
+    cuts: int = 0
+    strong: int = 0                   # of them on the beat that opens a bar
+    drop: float | None = None         # where the song drops, in reel time
+
+
+def cuts_on_beat(plan: EditPlan, track: Path, asked: float | str | None, words: list, source_duration: float,
+                 max_seconds: float) -> Synced:
+    """Starts the music on a strong beat and moves the plan's cuts to the song's beats. Nothing moves when the
+    owner does not want it or the music has no clear beat. Shots that were already fitted to this part of this
+    track stay as they are: the owner may have approved them."""
     if not plan.beat_sync or len(plan.segments) < 2:
-        return 0, 0
+        plan.fitted = None
+        return Synced(music_mod.resolve_start(track, asked, plan.duration))
+
+    def shots() -> list:
+        return [[s.start, s.end, s.speed, s.freeze] for s in plan.segments]
+
+    song = [track.name, track.stat().st_size, asked]
+    done, plan.fitted = plan.fitted, None
+    if done and done.get("song") == song and done.get("shots") == shots():
+        try:
+            synced = Synced(**done["result"])
+            plan.fitted = done
+            return synced
+        except (KeyError, TypeError):
+            pass
+    start = music_mod.resolve_start(track, asked, plan.duration)
     try:
-        found = beats.find(track, music_from, plan.duration + beats.MAX_SHIFT)
+        music = beats.hear(track, start, plan.duration)
     except MemoryShort:
         raise
     except PipelineError as exc:                         # a reel with its cuts as planned is fine too
         log.warning("no beats: %s", exc)
-        return 0, 0
-    if not found:
-        return 0, 0
-    on, cuts = beats.snap(plan, found, words, source_duration=source_duration, max_seconds=max_seconds)
-    log.info("%d of %d cuts are on a beat", on, cuts)
-    return on, cuts
+        return Synced(start)
+    if not music.beats:
+        return Synced(start)
+    shift = beats.first_bar(music, start)
+    music = music.moved(-shift)
+    on, cuts, strong = beats.snap(plan, music, words, source_duration=source_duration, max_seconds=max_seconds)
+    log.info("%d of %d cuts are on a beat, %d of them on a strong one; the music starts at %.2f s", on, cuts, strong,
+             start + shift)
+    synced = Synced(round(start + shift, 3), on, cuts, strong, music.drop)
+    plan.fitted = {"song": song, "shots": shots(), "result": asdict(synced)}
+    return synced
+
+
+def song_bar(track: Path, start: float) -> float:
+    """Seconds a bar of the track lasts, for the editor to plan the shots by; 0 when that is not clear."""
+    try:
+        return beats.hear(track, start, 2 * beats.LISTEN - 8).bar
+    except PipelineError as exc:
+        log.warning("no bars for the editor: %s", exc)
+        return 0.0
 
 
 def resolve_order(order: str, meta: dict, words: list) -> str:

@@ -81,7 +81,10 @@ class EditPlan:
     music: str = ""                      # "" | "uploaded" (the owner's track) | a library track name
     music_volume: float = 0.5            # music level between sentences; lowered automatically under speech
     music_start: float | str | None = None   # where in the track to start: seconds, "loudest", or None (default)
-    beat_sync: bool = True               # with music: cuts without speech move to the nearest beat (beats.py)
+    beat_sync: bool = True               # with music: cuts without speech move to the song's beats (beats.py)
+    drop_effect: str = "flash"           # how the shot starts where the song drops: flash | zoom | none
+    fitted: dict | None = None           # the music these shots were fitted to, and how (run.cuts_on_beat)
+    hand_timed: bool = False             # the owner set the shots' times: cuts move only to the nearest beat
     ig_caption: str = ""
     hashtags: list[str] = field(default_factory=list)
     summary: str = ""
@@ -327,6 +330,9 @@ def from_dict(data: dict, *, source_duration: float, max_seconds: float, keep_or
         music_volume=_num(data.get("music_volume"), 0.5, 0.0, 1.5),
         music_start=music_start(data.get("music_start")),
         beat_sync=data.get("beat_sync") is not False,
+        drop_effect=data.get("drop_effect") if data.get("drop_effect") in ("zoom", "none") else "flash",
+        fitted=data["fitted"] if isinstance(data.get("fitted"), dict) else None,
+        hand_timed=data.get("hand_timed") is True,
         ig_caption=str(data.get("ig_caption") or "").strip()[:2000],
         hashtags=[str(h).strip() for h in hashtags if str(h).strip()][:15],
         summary=str(data.get("summary") or "").strip(),

@@ -217,6 +217,9 @@ def _shots(plan: EditPlan, data: dict, meta: dict, wanted) -> bool:
         chosen.append(row)
     if chosen == data["segments"]:
         return False
+    if any((row["start"], row["end"]) != (data["segments"][item["id"]]["start"], data["segments"][item["id"]]["end"])
+           for row, item in zip(chosen, wanted)):
+        data["hand_timed"] = True                              # the music may move these cuts only a little
     data["segments"], data["order"] = chosen, "manual"
     return True
 

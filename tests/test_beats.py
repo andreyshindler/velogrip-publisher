@@ -1,6 +1,7 @@
 """Cuts on the beat, and taking the camera shake out of a shot."""
 
 import array
+import importlib.util
 import math
 import random
 import shutil
@@ -11,10 +12,12 @@ from pathlib import Path
 from unittest import mock
 
 from pipeline import beats, editor, media, music, plan as plan_mod, run as pipeline_run
+from pipeline.beats import Music
 from pipeline.plan import EditPlan, Segment
 from pipeline.transcribe import Word
 
 FFMPEG = shutil.which("ffmpeg") is not None
+MODEL = importlib.util.find_spec("onnxruntime") is not None
 
 
 def drum(path: Path, bpm: float, first: float, seconds: float = 24.0, hits: bool = True) -> list[float]:
@@ -75,8 +78,8 @@ def half_seconds(until: float = 60) -> list[float]:
 class Snap(unittest.TestCase):
     def snap(self, segments, words=(), source=100.0, limit=60.0, **more):
         plan = EditPlan(segments=segments, **more)
-        result = beats.snap(plan, half_seconds(), list(words), source_duration=source, max_seconds=limit)
-        return plan, result
+        result = beats.snap(plan, Music(half_seconds()), list(words), source_duration=source, max_seconds=limit)
+        return plan, result[:2]
 
     def ends(self, plan):
         return [round(end, 3) for _, _, end in plan.timeline()]
@@ -87,7 +90,7 @@ class Snap(unittest.TestCase):
         self.assertEqual(self.ends(plan)[:3], [2.0, 3.5, 5.5])
         self.assertEqual(plan.segments[3], Segment(40, 41.7), "the end of the reel is no cut")
         again = [s for s in plan.segments]
-        beats.snap(plan, half_seconds(), [], source_duration=100, max_seconds=60)
+        beats.snap(plan, Music(half_seconds()), [], source_duration=100, max_seconds=60)
         self.assertEqual(plan.segments, again, "on the beat already: stays")
 
     def test_small_moves_do_not_add_up(self):
@@ -97,7 +100,7 @@ class Snap(unittest.TestCase):
 
     def test_slow_music_uses_halfway_points(self):
         plan = EditPlan(segments=[Segment(10 * i, 10 * i + 1.45) for i in range(1, 12)])
-        on, cuts = beats.snap(plan, list(range(40)), [], source_duration=200, max_seconds=60)
+        on, cuts, _ = beats.snap(plan, Music([float(t) for t in range(40)]), [], source_duration=200, max_seconds=60)
         self.assertEqual(on, cuts)
         for n, end in enumerate(self.ends(plan)[:-1], 1):
             self.assertLessEqual(abs(end - 1.45 * n), 0.5)
@@ -132,17 +135,6 @@ class Snap(unittest.TestCase):
         self.assertEqual(self.ends(plan), [2.0, 3.5])
         self.assertLessEqual(plan.duration, 5.75)
 
-    def test_off_and_without_a_beat(self):
-        plan = EditPlan(segments=[Segment(10, 12.1), Segment(20, 23)])
-        with mock.patch.object(beats, "find", return_value=[]) as find:
-            self.assertEqual(pipeline_run.cuts_on_beat(plan, Path("x"), 0, [], 60, 60), (0, 0))
-            plan.beat_sync = False
-            pipeline_run.cuts_on_beat(plan, Path("x"), 0, [], 60, 60)
-        self.assertEqual(find.call_count, 1)
-        with mock.patch.object(beats, "find", side_effect=media.PipelineError("broken file")):
-            plan.beat_sync = True
-            self.assertEqual(pipeline_run.cuts_on_beat(plan, Path("x"), 0, [], 60, 60), (0, 0))
-
     def test_plan_fields(self):
         raw = {"segments": [{"start": 0, "end": 4, "stabilize": True},
                             {"start": 5, "end": 9, "stabilize": True, "arrow": {"x": 0.5, "y": 0.5}, "freeze": 1}]}
@@ -152,6 +144,220 @@ class Snap(unittest.TestCase):
         off = plan_mod.from_dict(dict(plan.to_dict(), beat_sync=False), source_duration=20, max_seconds=60)
         self.assertFalse(off.beat_sync)
         self.assertTrue(off.segments[0].stabilize)
+        self.assertEqual((plan.drop_effect, plan.hand_timed, plan.fitted), ("flash", False, None))
+        odd = plan_mod.from_dict(dict(raw, drop_effect="boom", hand_timed="yes", fitted=[1]), source_duration=20,
+                                 max_seconds=60)
+        self.assertEqual((odd.drop_effect, odd.hand_timed, odd.fitted), ("flash", False, None))
+
+
+def four_four(beat: float = 0.5, until: float = 60, first: int = 0, drop: float | None = None) -> Music:
+    """Beats `beat` apart; every fourth one, from number `first`, opens a bar."""
+    times = [round(i * beat, 3) for i in range(int(until / beat))]
+    return Music(times, times[first::4], drop)
+
+
+class Bars(unittest.TestCase):
+    """Shots as long as the song's bars, with the cuts on the strong beats."""
+
+    def snap(self, lengths, music, words=(), **more):
+        plan = EditPlan(segments=[Segment(10 * i, 10 * i + n) for i, n in enumerate(lengths, 1)], **more)
+        return plan, beats.snap(plan, music, list(words), source_duration=300, max_seconds=60)
+
+    def test_shots_last_a_bar_or_two(self):
+        plan, result = self.snap([1.8, 2.3, 3.7, 2.2, 1.7, 2.4], four_four())
+        self.assertEqual([s.length for s in plan.segments[:-1]], [2.0, 2.0, 4.0, 2.0, 2.0])
+        self.assertEqual(result, (5, 5, 5))
+
+    def test_slow_song_uses_half_bars_and_a_fast_one_two(self):
+        plan, result = self.snap([1.6, 1.7, 1.4, 1.5, 2], four_four(0.75))           # a bar is 3 s
+        self.assertEqual([s.length for s in plan.segments[:-1]], [1.5] * 4)
+        self.assertEqual(result, (4, 4, 2))
+        plan, _ = self.snap([2.6, 2.5, 2.2, 2], four_four(0.3))                      # a bar is 1.2 s
+        for shot in plan.segments[:-1]:
+            self.assertAlmostEqual(shot.length, 2.4, places=2)
+
+    def test_three_four(self):
+        times = [round(i * 0.5, 3) for i in range(100)]
+        plan, result = self.snap([1.4, 1.6, 1.7, 2], Music(times, times[::3]))
+        self.assertEqual([s.length for s in plan.segments[:-1]], [1.5] * 3)
+        self.assertEqual(result, (3, 3, 3))
+
+    def test_the_reel_keeps_about_its_length(self):
+        rnd = random.Random(4)
+        for _ in range(30):
+            lengths = [round(rnd.uniform(1, 3.4), 2) for _ in range(13)]
+            plan, (on, cuts, _) = self.snap(lengths, four_four(0.45))
+            self.assertEqual(on, cuts)
+            self.assertLess(abs(plan.duration - sum(lengths)), 3.0)
+
+    def test_speech_moves_nothing(self):
+        plan, result = self.snap([2.3, 2.4, 2], four_four(), [Word(10, 12.3, "מילה"), Word(20, 22.4, "עוד")])
+        self.assertEqual([s.length for s in plan.segments], [Segment(10, 12.3).length, Segment(20, 22.4).length, 2])
+        self.assertEqual(result[0], 0)
+
+    def test_shots_timed_by_hand_move_only_a_little(self):
+        plan, result = self.snap([2.6, 1.4, 2], four_four(), hand_timed=True)
+        self.assertEqual([round(s.length, 3) for s in plan.segments], [2.5, 1.5, 2])
+        self.assertEqual(result, (2, 2, 1))
+
+    def test_a_cut_lands_on_the_drop(self):
+        plan, _ = self.snap([2, 2, 2.9, 2, 2], four_four(drop=6.0))
+        self.assertIn(6.0, [end for _, _, end in plan.timeline()])
+        self.assertTrue(beats.mark_drop(plan, 6.0))
+        self.assertEqual([s.transition for s in plan.segments], ["cut", "cut", "cut", "flash", "cut"])
+        self.assertFalse(beats.mark_drop(plan, 6.0), "has its effect already")
+        self.assertFalse(beats.mark_drop(plan, 5.0), "no cut there")
+        plan, _ = self.snap([2, 2, 2], four_four(drop=4.0), drop_effect="zoom")
+        beats.mark_drop(plan, 4.0)
+        self.assertEqual(plan.segments[2].transition, "zoom")
+        plan, _ = self.snap([2, 2, 2], four_four(drop=4.0), drop_effect="none")
+        self.assertFalse(beats.mark_drop(plan, 4.0))
+
+    def test_the_first_bar(self):
+        music = four_four(first=1)                                   # bars at 0.5, 2.5 …
+        self.assertEqual(beats.first_bar(music, 30.0), 0.5)
+        self.assertEqual(beats.first_bar(music.moved(-1.0), 30.0), -0.5)
+        self.assertEqual(beats.first_bar(music.moved(-1.0), 0.0), 1.5, "nothing before the top of the song")
+        self.assertEqual(beats.first_bar(Music(half_seconds()), 30.0), 0.0)
+        self.assertEqual((music.bar, Music().bar), (2.0, 0.0))
+
+    def test_bars_out_of_unsure_answers(self):
+        sure = [0.9, 0.1, 0.0, 0.2] * 4 + [0.1, 0.1, 0.9, 0.0] * 5    # the song skips two beats after 16
+        found = beats._bars([(float(i), v) for i, v in enumerate(sure)])
+        self.assertEqual(found[:4] + found[-4:], [0, 4, 8, 12, 22, 26, 30, 34])
+        self.assertEqual(beats._bars([(float(i), 0.3) for i in range(40)]), [], "nothing stands out")
+        self.assertEqual(beats._bars([(float(i), 0.9 * (i % 3 == 1)) for i in range(30)])[:3], [1, 4, 7])
+
+    def test_steady(self):
+        even = [[i * 0.5, 0.5] for i in range(20)]
+        self.assertEqual(len(beats._steady(even[:7] + even[8:])), 20, "a missed beat is filled in")
+        self.assertEqual(beats._steady([[i * i * 0.1, 0.5] for i in range(20)]), [])
+        self.assertEqual(beats._steady(even[:5]), [])
+
+    def test_drop(self):
+        bars = [2.0 * i for i in range(12)]
+        quiet, loud = [-24.0, -40.0], [-16.0, -18.0]
+        self.assertEqual(beats._drop(bars, [quiet] * 120 + [loud] * 120, 2.5, 20), 12.0)
+        self.assertIsNone(beats._drop(bars, [quiet] * 120 + [loud] * 120, 13, 20), "outside the reel")
+        self.assertIsNone(beats._drop(bars, [loud] * 240, 2.5, 20))
+        self.assertIsNone(beats._drop(bars, [quiet] * 120 + [loud] * 8 + [quiet] * 112, 2.5, 20), "one hit")
+
+
+class OnTheSong(unittest.TestCase):
+    """run.cuts_on_beat: the start of the music, and shots that were fitted before."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.track = self.dir / "a.mp3"
+        self.track.write_bytes(b"x" * 10)
+        self.heard = mock.patch.object(beats, "hear", return_value=four_four(first=1, drop=6.5)).start()
+        mock.patch.object(music, "track_seconds", return_value=100.0).start()
+        self.addCleanup(mock.patch.stopall)
+
+    def fit(self, plan, asked=20.0):
+        return pipeline_run.cuts_on_beat(plan, self.track, asked, [], 100, 60)
+
+    def plan(self, **more):
+        return EditPlan(segments=[Segment(10, 12.1), Segment(20, 21.8), Segment(30, 32.2), Segment(40, 42)], **more)
+
+    def test_the_music_starts_on_a_strong_beat(self):
+        plan = self.plan()
+        synced = self.fit(plan)
+        self.assertEqual(synced, pipeline_run.Synced(20.5, 3, 3, 3, 6.0))
+        self.assertEqual([s.length for s in plan.segments[:3]], [2.0, 2.0, 2.0])
+
+    def test_approved_shots_stay(self):
+        plan = self.plan()
+        first = self.fit(plan)
+        again = plan_mod.from_dict(plan.to_dict(), source_duration=100, max_seconds=60)
+        self.assertEqual(self.fit(again), first)
+        self.assertEqual(again.segments, plan.segments)
+        self.assertEqual(self.heard.call_count, 1, "the song was heard already")
+        self.fit(again, asked=40.0)
+        self.assertEqual(self.heard.call_count, 2, "another part of the song")
+        again.segments.pop(0)
+        self.fit(again, asked=40.0)
+        self.assertEqual(self.heard.call_count, 3, "other shots")
+        self.track.write_bytes(b"another song")
+        self.fit(again, asked=40.0)
+        self.assertEqual(self.heard.call_count, 4, "another song")
+        again.fitted["result"] = {"odd": 1}
+        self.fit(again, asked=40.0)
+        self.assertEqual(self.heard.call_count, 5, "a plan that cannot be read is heard afresh")
+
+    def test_off_and_without_a_beat(self):
+        plan = self.plan(beat_sync=False)
+        self.assertEqual(self.fit(plan), pipeline_run.Synced(20.0))
+        self.assertEqual(self.heard.call_count, 0)
+        plan.beat_sync = True
+        self.heard.return_value = Music()
+        self.assertEqual(self.fit(plan), pipeline_run.Synced(20.0))
+        self.heard.side_effect = media.PipelineError("broken file")
+        self.assertEqual(self.fit(plan), pipeline_run.Synced(20.0))
+        self.assertEqual(pipeline_run.song_bar(self.track, 0), 0.0)
+        self.assertEqual(plan.segments, self.plan().segments)
+        self.assertIsNone(plan.fitted)
+
+    @unittest.skipUnless(importlib.util.find_spec("telegram"), "needs python-telegram-bot")
+    def test_what_the_owner_is_told(self):
+        from types import SimpleNamespace
+        from bot import app
+        state = SimpleNamespace(revisions=0, caption="טקסט")
+        result = {"duration": 20, "music": "שיר", "on_beat": (9, 10), "strong": 7, "drop": 9.99}
+        text = app.draft_text(state, result)
+        self.assertIn("🥁 9 מתוך 10 חיתוכים על הקצב, 7 מהם על הפעימה החזקה\n⚡ אפקט ברגע שהשיר נופל (0:10)", text)
+        text = app.draft_text(state, dict(result, strong=0, drop=None))
+        self.assertIn("חיתוכים על הקצב\n", text + "\n")
+        self.assertNotIn("⚡", text)
+
+    def test_what_the_editor_is_told(self):
+        self.assertIn("about 1.8 s long (3.5 s", editor.music_rule(True, [], 1.76))
+        self.assertIn("about 1.5 s long (3.0 s", editor.music_rule(True, [], 3.0))
+        self.assertIn("about 2.0 s long (4.0 s", editor.music_rule(True, [], 1.0))
+        self.assertNotIn("bars", editor.music_rule(True, []))
+
+
+@unittest.skipUnless(FFMPEG and MODEL, "needs ffmpeg and onnxruntime")
+class HearBars(unittest.TestCase):
+    """The real model, on a drum loop whose bars and drop are known."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir)
+
+    def test_bars_and_drop(self):
+        import numpy as np
+        rate, beat, rng = 22050, 0.5, np.random.default_rng(1)
+        t = np.arange(int(beat * rate)) / rate
+        out = np.zeros(40 * rate)
+        for k in range(78):
+            notes = ((0, 3, 7), (-4, 0, 3), (3, 7, 10), (-2, 2, 5))[k // 4 % 4]
+            sound = sum(1500 * np.sin(2 * np.pi * 220 * 2 ** (n / 12) * t) for n in notes) * np.exp(-3 * t)
+            if k >= 32 and k % 4 == 0:                                # the bass and drums come in at 16.3 s
+                sound += 14000 * np.sin(2 * np.pi * 55 * t) * np.exp(-8 * t)
+            elif k >= 32 and k % 2:
+                sound += rng.normal(0, 7000, len(t)) * np.exp(-25 * t)
+            at = int((0.3 + k * beat) * rate)
+            out[at:at + len(t)] += sound
+        with wave.open(str(self.dir / "a.wav"), "wb") as f:
+            f.setnchannels(1), f.setsampwidth(2), f.setframerate(rate)
+            f.writeframes(np.clip(out, -32000, 32000).astype("<i2").tobytes())
+        heard = beats.hear(self.dir / "a.wav", 6.0, 24)
+        self.assertAlmostEqual(heard.bar, 2.0, delta=0.05)
+        for bar in heard.bars[1:-1]:
+            self.assertLess(abs((bar + 6.0 - 0.3) / 2 - round((bar + 6.0 - 0.3) / 2)) * 2, 0.05, bar)
+        self.assertAlmostEqual(heard.drop, 10.3, delta=0.05)
+
+    def test_noise_has_no_beat(self):
+        drum(self.dir / "a.wav", 120, 0.2, hits=False)
+        self.assertEqual(beats.hear(self.dir / "a.wav", 0, 20), Music())
+
+    def test_without_the_model(self):
+        drum(self.dir / "a.wav", 120, 0.31)
+        with mock.patch.object(beats, "_listen", side_effect=media.MemoryShort("no memory")):
+            heard = beats.hear(self.dir / "a.wav", 0, 20)
+        self.assertEqual((len(heard.beats) > 35, heard.bars, heard.drop), (True, [], None))
 
 
 class ShakeNote(unittest.TestCase):
