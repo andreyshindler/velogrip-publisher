@@ -68,13 +68,13 @@ def _hear(job: Job, settings: config.Settings, src: Path, info: MediaInfo, langu
     wav = job.file("audio.wav")
     media.extract_audio(src, wav)
     spoken, also = language or settings.language, []
-    spans = [(0.0, info.duration, spoken)]
+    spans, said = [(0.0, info.duration, spoken)], []
     if language is None:                              # sentence by sentence
         said = transcribe.sentence_languages([wav], settings, _part(report, 0, DETECT_SHARE))[0]
         spoken = transcribe.base_language(said, settings.language)
         spans = transcribe.language_spans(info.duration, said, spoken)
         also = sorted({code for *_, code in spans} - {spoken})
-    words = transcribe.transcribe_spans(wav, spans, settings, _part(report, DETECT_SHARE, 1))
+    words = transcribe.transcribe_spans(wav, spans, settings, _part(report, DETECT_SHARE, 1), said)
     wav.unlink(missing_ok=True)
     return words, spoken, also
 
@@ -102,7 +102,8 @@ def _hear_many(job: Job, settings: config.Settings, clips: list[dict], infos: li
         own = transcribe.language_spans(i.duration, sentences, c["language"])
         c["also"] = sorted({code for *_, code in own} - {c["language"]})
         spans += [(c["offset"] + a, c["offset"] + b, code) for a, b, code in own]
-    words = transcribe.transcribe_spans(wav, spans, settings, _part(report, DETECT_SHARE, 1))
+    sentences = [(c["offset"] + a, c["offset"] + b, code) for c, own in zip(clips, said) for a, b, code in own]
+    words = transcribe.transcribe_spans(wav, spans, settings, _part(report, DETECT_SHARE, 1), sentences)
     wav.unlink(missing_ok=True)
     return words
 

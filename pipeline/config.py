@@ -43,7 +43,7 @@ class Settings:
     whisper_vad: bool
     whisper_prompt: str   # vocabulary hint for Hebrew clips ("" = none)
     language: str
-    alt_language: str     # a second language the owner's clips are spoken in ("" = only `language`)
+    alt_language: str     # other languages the clips may be spoken in, "ru,en" ("" = only `language`)
     detect_model_path: Path   # small whisper model that tells which language each sentence is in
     editor: str  # "claude" or "auto" (no LLM, heuristic plan)
     claude_bin: str
@@ -85,7 +85,7 @@ def load() -> Settings:
         # Without this hint whisper drops the rider's exclamations ("איי איי איי") and hears "סעמק" as "שמר"
         whisper_prompt=_whisper_prompt(),
         language=_env("REEL_LANGUAGE", "he"),
-        alt_language=_env("REEL_ALT_LANGUAGE", "ru").lower().replace("off", ""),
+        alt_language=_env("REEL_ALT_LANGUAGE", "ru,en").lower().replace("off", ""),
         detect_model_path=Path(_env("DETECT_MODEL", "/opt/velogrip/models/ggml-base.bin")),
         editor=_env("REEL_EDITOR", "claude"),
         claude_bin=_env("CLAUDE_BIN", "claude"),

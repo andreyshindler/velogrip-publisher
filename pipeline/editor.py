@@ -206,8 +206,8 @@ def language_note(clips: list[dict] | None, language: str = "", also: Sequence[s
     lines = [f"- clip {n}: {name}" for n, name in enumerate(names, 1)] if clips else [f"- the clip: {names[0]}"]
     return "\n".join(["", "## Spoken language", *lines,
                       "Each `caption_lines` line is written in the language of the sentence spoken there, in its "
-                      "own script (Russian in Cyrillic letters): never translate it and never write a Russian "
-                      "sentence in Hebrew letters. A few words of the other language inside a sentence stay as "
+                      "own script (Russian in Cyrillic letters, English in Latin letters): never translate "
+                      "it and never write a Russian or English sentence in Hebrew letters. A few words of the other language inside a sentence stay as "
                       "the transcript has them. Everything "
                       "else you write (hook, card, ig_caption, summary) is in Hebrew, whatever the speech is.", ""])
 

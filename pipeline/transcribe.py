@@ -52,6 +52,9 @@ def dtw_preset(model: str) -> str | None:
 # whisper sometimes hears Russian as one of its neighbours
 LANGUAGE_FAMILY = {"ru": {"ru", "uk", "be"}}
 MIN_LANGUAGE_P = 0.5
+# English is the detector's favourite for noise, and Hebrew speech is full of English words: be surer of it
+ENGLISH_P, ENGLISH_SECONDS = 0.8, 1.0
+MOSTLY = 0.8              # a clip with this share of its speech in one language: what is unclear is in it too
 _FILE = re.compile(r"main: processing '(.+?)' \(")
 _DETECTED = re.compile(r"auto-detected language: (\w+) \(p = ([\d.]+)\)")
 _SEGMENT = re.compile(r"VAD segment \d+: start = ([\d.]+), end = ([\d.]+)")
@@ -61,6 +64,8 @@ SHORT = 0.6               # too short to tell the language: it takes its neighbo
 NEIGHBOUR = 1.5           # … when that one is at most this far away
 PAD = 0.15
 SPLIT_GAP = 1.0           # seconds of silence between pieces transcribed together
+FEWEST_WORDS = 0.5        # words a second under which a sentence counts as skipped (speech has 2-3)
+MAX_FILLS = 6             # stretches transcribed again in one recording
 
 Span = tuple[float, float, str]          # start, end, language
 
@@ -104,6 +109,31 @@ def _cut_wav(wav: Path, pieces: list[tuple[Path, float, float]]) -> None:
             fh.writeframes(pcm[round(max(0.0, a) * rate) * width:round(b * rate) * width])
 
 
+def _told(guess: tuple[str, float] | None, seconds: float, main: str, others: list[str]) -> tuple[str | None, bool]:
+    """What the detector's guess says about a sentence: (language, or None = like its neighbour; is it sure?)."""
+    if not guess:
+        return main, False
+    code, p = guess
+    for lang in others:
+        if code in LANGUAGE_FAMILY.get(lang, {lang}):
+            if lang == "en":
+                sure = p >= ENGLISH_P and seconds >= ENGLISH_SECONDS
+                return (lang if sure else None), sure
+            return (lang, True) if p >= MIN_LANGUAGE_P else (main, False)
+    return main, p >= MIN_LANGUAGE_P
+
+
+def _unclear_like_the_rest(rows: list[tuple[float, float, str | None, bool]], main: str
+                           ) -> tuple[list[tuple[float, float, str | None]], str]:
+    """In a clip that is nearly all in one other language, the sentences the detector was not sure of are in
+    it too. → (the sentences, the language for those nothing is known about)."""
+    total = sum(b - a for a, b, *_ in rows) or 1.0
+    for lang in {lang for *_, lang, sure in rows if sure and lang != main}:
+        if sum(b - a for a, b, l, sure in rows if sure and l == lang) >= MOSTLY * total:
+            return [(a, b, l if sure else None) for a, b, l, sure in rows], lang
+    return [(a, b, l) for a, b, l, _ in rows], main
+
+
 def _sentence_languages(guesses: list[tuple[float, float, str | None]], main: str) -> list[Span]:
     """Too short to tell (None): the nearest sentence's language if it is close, else the main one."""
     out = []
@@ -119,17 +149,18 @@ def _sentence_languages(guesses: list[tuple[float, float, str | None]], main: st
 def sentence_languages(wavs: list[Path | None], settings: Settings,
                        progress: Callable[[float], None] | None = None) -> list[list[Span]]:
     """For each recording (None = a clip without sound) its sentences and the language each is spoken in:
-    the alternative language (Russian) or the main one. A few words of the other language inside a sentence
+    the main one or one of the others (Russian, English). A few words of another language inside a sentence
     do not change it. Speech is found by VAD, the language by a small model (0.9 s a sentence on 2 threads;
-    95 of 96 short Hebrew and Russian phrases right, also with wind)."""
+    95 of 96 short Hebrew and Russian phrases right, also with wind; English: see ENGLISH_P)."""
     nothing: list[list[Span]] = [[] for _ in wavs]
-    main, alt = settings.language, settings.alt_language
+    main = settings.language
+    others = [code for code in re.split(r"[\s,]+", settings.alt_language) if code and code != main]
     heard = [(i, w) for i, w in enumerate(wavs) if w is not None]
-    if not alt or alt == main or main == "auto" or not heard:
+    if not others or main == "auto" or not heard:
         return nothing
     missing = [p for p in (settings.vad_model_path, settings.detect_model_path) if not p.exists()]
     if missing:
-        log.warning("not telling %s from %s: no %s", main, alt, ", ".join(map(str, missing)))
+        log.warning("not telling %s from %s: no %s", main, "/".join(others), ", ".join(map(str, missing)))
         return nothing
     pieces: list[tuple[int, float, float, Path | None]] = []      # recording, start, end, its own WAV
     try:
@@ -162,14 +193,13 @@ def sentence_languages(wavs: list[Path | None], settings: Settings,
         for n, a, b, part in pieces:
             if n != i:
                 continue
-            lang = None
+            lang, sure = None, False
             if part is not None:
                 guess = said.get(part)
-                ok = guess and guess[0] in LANGUAGE_FAMILY.get(alt, {alt}) and guess[1] >= MIN_LANGUAGE_P
-                lang = alt if ok else main
-                log.info("speech %d, %.1f–%.1fs: %s → %s", n + 1, a, b, guess, lang)
-            rows.append((a, b, lang))
-        result[i] = _sentence_languages(rows, main)
+                lang, sure = _told(guess, b - a, main, others)
+                log.info("speech %d, %.1f–%.1fs: %s → %s", n + 1, a, b, guess, lang or "like its neighbour")
+            rows.append((a, b, lang, sure))
+        result[i] = _sentence_languages(*_unclear_like_the_rest(rows, main))
     return result
 
 
@@ -207,12 +237,52 @@ def language_spans(duration: float, sentences: list[Span], base: str) -> list[Sp
 
 
 def transcribe_spans(wav: Path, spans: list[Span], settings: Settings,
-                     progress: Callable[[float], None] | None = None) -> list[Word]:
-    """The recording in one language: as it is. Several: each language's stretches together."""
+                     progress: Callable[[float], None] | None = None, said: list[Span] = ()) -> list[Word]:
+    """The recording in one language: as it is. Several: each language's stretches together, and the
+    sentences (`said`) whisper skipped there once more on their own."""
     languages = {lang for *_, lang in spans}
     if len(languages) <= 1:
         return transcribe(wav, settings, next(iter(languages)) if languages else settings.language, progress)
-    return transcribe_mixed(wav, [(a, b) for a, b, _ in spans], [lang for *_, lang in spans], settings, progress)
+    words = transcribe_mixed(wav, [(a, b) for a, b, _ in spans], [lang for *_, lang in spans], settings, progress)
+    return fill_skipped(wav, words, list(said), settings)
+
+
+def skipped(words: list[Word], said: list[Span]) -> list[Span]:
+    """Stretches where speech was found but (almost) no words came out; neighbours in one language together."""
+    out: list[Span] = []
+    for a, b, lang in said:
+        heard = sum(a - PAD <= (w.start + w.end) / 2 <= b + PAD for w in words)
+        if b - a < 1.0 or heard >= FEWEST_WORDS * (b - a):
+            continue
+        if out and out[-1][2] == lang and a - out[-1][1] <= 2.5 and b - out[-1][0] <= 28:
+            out[-1] = (out[-1][0], b, lang)
+        else:
+            out.append((a, b, lang))
+    return out
+
+
+def fill_skipped(wav: Path, words: list[Word], said: list[Span], settings: Settings) -> list[Word]:
+    """whisper sometimes stops after one sentence of stretches that were put together, or skips the first
+    ones. Such a stretch is transcribed again alone, and replaces what was there if it has more words."""
+    for n, (a, b, lang) in enumerate(skipped(words, said)):
+        if n >= MAX_FILLS:
+            log.warning("more speech without words; leaving it")
+            break
+        part = wav.with_name(f"{wav.stem}_again.wav")
+        start = max(0.0, a - PAD)
+        try:
+            _cut_wav(wav, [(part, start, b + PAD)])
+            found = [Word(round(w.start + start, 3), round(min(w.end + start, b + PAD), 3), w.text, w.p)
+                     for w in transcribe(part, settings, lang) if w.start + start < b + PAD]
+        finally:
+            part.unlink(missing_ok=True)
+            part.with_suffix(".json").unlink(missing_ok=True)
+        inside = [w for w in words if start <= (w.start + w.end) / 2 <= b + PAD]
+        log.info("speech without words, %.1f–%.1fs (%s): %d words on their own, %d before", a, b, lang,
+                 len(found), len(inside))
+        if len(found) > len(inside):
+            words = sorted([w for w in words if w not in inside] + found, key=lambda w: w.start)
+    return words
 
 
 def transcribe_mixed(wav: Path, spans: list[tuple[float, float]], languages: list[str], settings: Settings,

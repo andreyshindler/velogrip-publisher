@@ -1,4 +1,4 @@
-"""Hebrew and Russian: every clip is captioned in the language mostly spoken in it."""
+"""Hebrew, Russian and English: every clip is captioned in the language mostly spoken in it."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from pipeline.transcribe import Word
 def settings_for(tmp: Path, **changes):
     (tmp / "ggml-silero-v5.1.2.bin").write_bytes(b"vad")
     (tmp / "ggml-base.bin").write_bytes(b"model")
-    return dataclasses.replace(config.load(), **{"models_dir": tmp, "language": "he", "alt_language": "ru",
+    return dataclasses.replace(config.load(), **{"models_dir": tmp, "language": "he", "alt_language": "ru,en",
                                                  "detect_model_path": tmp / "ggml-base.bin", **changes})
 
 
@@ -63,12 +63,30 @@ class Detect(unittest.TestCase):
         seen: dict = {}
         said = self.heard({"a.wav": [(1, 3), (5, 8), (10, 11)], "b.wav": [(2, 4), (6, 6.4), (7, 9)]},
                           {"a_s0.wav": "he (p = 0.97)", "a_s1.wav": "ru (p = 0.99)", "a_s2.wav": "ru (p = 0.32)",
-                           "b_s0.wav": "uk (p = 0.80)", "b_s2.wav": "en (p = 0.90)"}, seen)
+                           "b_s0.wav": "uk (p = 0.80)", "b_s2.wav": "ja (p = 0.90)"}, seen)
         self.assertEqual(said, [[(1, 3, "he"), (5, 8, "ru"), (10, 11, "he")], [],
                                 [(2, 4, "ru"), (6, 6.4, "he"), (7, 9, "he")]])    # the short one: like its neighbour
         self.assertEqual(seen["a_s0.wav"], 2.15)                                 # the sentence, a little padded
         self.assertNotIn("b_s1.wav", seen)                                       # too short to ask
         self.assertEqual(sorted(p.name for p in self.tmp.glob("*.wav")), ["a.wav", "b.wav"])
+
+    def test_an_english_clip(self):
+        """Nearly all of it surely English: what the detector was not sure of is English too."""
+        said = self.heard({"a.wav": [(0, 5), (5.3, 5.7), (6, 6.8), (9, 10.5), (12.5, 19)]},
+                          {"a_s0.wav": "en (p = 0.99)", "a_s2.wav": "en (p = 0.95)", "a_s3.wav": "cy (p = 0.31)",
+                           "a_s4.wav": "en (p = 0.97)"})
+        self.assertEqual({lang for *_, lang in said[0]}, {"en"})
+        self.assertEqual(len(said[0]), 5)
+
+    def test_english_must_be_sure_in_a_hebrew_clip(self):
+        answers = {"a_s0.wav": "he (p = 0.9)", "a_s1.wav": "en (p = 0.95)", "a_s2.wav": "en (p = 0.7)",
+                   "a_s3.wav": "en (p = 0.93)", "b_s0.wav": "en (p = 0.6)"}
+        speech = {"a.wav": [(0, 4), (4.5, 5.3), (6, 8), (10, 13)], "b.wav": [(1, 4)]}
+        said = self.heard(speech, answers)
+        # 0.8 s and "70 % sure" stay Hebrew; a clear sentence in English is English; noise alone is not
+        self.assertEqual([lang for *_, lang in said[0]], ["he", "he", "he", "en"])
+        self.assertEqual(said[2], [(1, 4, "he")])
+        self.assertEqual([lang for *_, lang in self.heard(speech, answers, alt_language="ru")[0]], ["he"] * 4)
 
     def test_turned_off_or_a_model_missing(self):
         with mock.patch.object(transcribe, "run", side_effect=AssertionError("whisper ran")):
@@ -135,6 +153,30 @@ class Mixed(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in tmp.iterdir()), ["audio.wav"])
 
 
+class Skipped(unittest.TestCase):
+    def test_which_sentences_have_no_words(self):
+        said = [(0.9, 7.9, "he"), (8.7, 10.4, "he"), (12.6, 14.1, "he"), (17.5, 24.0, "en"), (30.0, 30.8, "he")]
+        words = [Word(17.5 + i * .5, 17.9 + i * .5, "x") for i in range(12)]
+        self.assertEqual(transcribe.skipped(words, said), [(0.9, 14.1, "he")])    # the last one is too short to tell
+
+    def test_they_are_transcribed_again_alone(self):
+        wav = Path(tempfile.mkdtemp()) / "audio.wav"
+        write_wav(wav, 20)
+        said = [(2.0, 6.0, "he"), (8.0, 12.0, "en"), (15.0, 19.0, "he")]
+        before = [Word(2.5, 2.9, "שריד")] + [Word(8 + i * .5, 8.4 + i * .5, "ok") for i in range(8)]
+        asked = []
+
+        def fake(part, settings, language=None, progress=None):
+            asked.append(language)
+            return [Word(0.15 + i, 0.5 + i, f"מילה{i}") for i in range(3)] if len(asked) == 1 else []
+        with mock.patch.object(transcribe, "transcribe", fake):
+            words = transcribe.fill_skipped(wav, before, said, None)
+        self.assertEqual(asked, ["he", "he"])
+        self.assertEqual([(w.text, w.start) for w in words[:3]], [("מילה0", 2.0), ("מילה1", 3.0), ("מילה2", 4.0)])
+        self.assertEqual(len(words), 11, "nothing came of the last stretch, and the English stays")
+        self.assertEqual([p.name for p in wav.parent.iterdir()], ["audio.wav"])
+
+
 class Again(unittest.TestCase):
     """A job transcribed by an older version is transcribed again on a re-edit."""
 
@@ -184,6 +226,7 @@ class Around(unittest.TestCase):
         self.assertIn("clip 2: Russian", note)
         self.assertIn("with some sentences in Russian", editor.language_note(None, "he", ["ru"]))
         self.assertIn("never translate", note)
+        self.assertIn("- the clip: English", editor.language_note(None, "en"))
         self.assertIn("is in Hebrew", note)
 
     def test_make_plan_puts_the_languages_in_the_brief(self):
@@ -218,6 +261,8 @@ class Around(unittest.TestCase):
         self.assertEqual(app.speech_note(job, "he"), "🗣️ חלק מהכתוביות ברוסית בסרטון 2")
         job.write_json("meta.json", {"language": "ru", "also": ["he"]})
         self.assertEqual(app.speech_note(job, "he"), "🗣️ כתוביות ברוסית")
+        job.write_json("meta.json", {"language": "en", "also": []})
+        self.assertEqual(app.speech_note(job, "he"), "🗣️ כתוביות באנגלית")
         job.write_json("meta.json", {"language": "he"})
         self.assertEqual(app.speech_note(job, "he"), "")
 
