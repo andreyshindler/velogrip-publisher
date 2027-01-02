@@ -371,19 +371,20 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
         log.warning("lint reported %d error(s); rendering anyway", len(errors))
     t_render = time.monotonic()
     progress("render")
-    job.file("publish.mp4").unlink(missing_ok=True)
+    # the last draft stays whole until the new one is: this may fail or be stopped at any moment
+    made, silent = job.file("new_draft.mp4"), job.file("new_publish.mp4")
 
     def without_song() -> None:
         if attach:
-            media.with_footage_sound(job.file("draft.mp4"), job.file("edit.mp4"), job.file("publish.mp4"),
-                                     duration=duration, volume=plan.original_volume)
+            media.with_footage_sound(made, job.file("edit.mp4"), silent, duration=duration,
+                                     volume=plan.original_volume)
 
     if overlay:      # Chrome paints only the graphics; ffmpeg lays them on the footage and encodes once
         frames = job.file("overlay")
         try:
             with memory.room(memory.RENDER, "the render"):
                 render.render_overlay(project, frames, settings, lambda f: progress("render", 0.75 * f))
-                final = media.composite(job.file("edit.mp4"), frames, job.file("draft.mp4"), duration=duration,
+                final = media.composite(job.file("edit.mp4"), frames, made, duration=duration,
                                         footage_volume=plan.original_volume, music=bed,
                                         progress=lambda f: progress("render", 0.75 + 0.25 * f))
                 without_song()
@@ -393,9 +394,14 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
     else:
         with memory.room(memory.RENDER, "the render"):
             render.render(project, job.file("rendered.mp4"), settings, _within(progress, "render"))
-        final = media.finalize(job.file("rendered.mp4"), job.file("draft.mp4"))
+        final = media.finalize(job.file("rendered.mp4"), made)
         job.file("rendered.mp4").unlink(missing_ok=True)
         without_song()
+    made.replace(job.file("draft.mp4"))
+    if attach:
+        silent.replace(job.file("publish.mp4"))
+    else:
+        job.file("publish.mp4").unlink(missing_ok=True)
 
     summary = {
         "job": job.id,

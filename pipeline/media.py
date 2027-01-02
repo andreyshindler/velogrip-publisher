@@ -15,6 +15,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, Sequence
 
+from . import stop
+
 log = logging.getLogger(__name__)
 
 WIDTH, HEIGHT, FPS = 1080, 1920, 30
@@ -37,23 +39,37 @@ def run(cmd: Sequence[str], *, cwd: Path | None = None, timeout: float | None = 
     With on_line, stdout and stderr are read line by line while the command runs (for progress);
     a line for which on_line returns True is consumed and left out of the error tail."""
     log.debug("$ %s", " ".join(map(str, cmd)))
+    stop.check()
     try:
         if on_line is not None:
             proc = _stream(cmd, cwd=cwd, env=env, timeout=timeout, on_line=on_line)
         else:
-            proc = subprocess.run(list(map(str, cmd)), cwd=cwd, env=env, timeout=timeout, input=input_text,
-                                  stdin=None if input_text is not None else subprocess.DEVNULL,
-                                  capture_output=True, text=True, errors="replace")
+            proc = _capture(cmd, cwd=cwd, env=env, timeout=timeout, input_text=input_text)
     except FileNotFoundError as exc:
         raise PipelineError(f"{cmd[0]} is not installed") from exc
     except subprocess.TimeoutExpired as exc:
         raise PipelineError(f"{Path(str(cmd[0])).name} timed out after {timeout:.0f}s") from exc
+    stop.check()                          # killed because the owner stopped the job
     if proc.returncode in (-9, 137):      # we kill only on a timeout (above): this was the system, out of memory
         raise MemoryShort(f"{Path(str(cmd[0])).name} was killed: out of memory")
     if check and proc.returncode != 0:
         tail = "\n".join((proc.stderr or proc.stdout).strip().splitlines()[-15:])
         raise PipelineError(f"{Path(str(cmd[0])).name} failed (exit {proc.returncode}):\n{tail}")
     return proc
+
+
+def _capture(cmd: Sequence[str], *, cwd, env, timeout, input_text) -> subprocess.CompletedProcess:
+    """subprocess.run with the output kept, but it can be stopped in the middle (stop.py)."""
+    args = list(map(str, cmd))
+    with subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL if input_text is None else subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace") as proc:
+        try:
+            with stop.watching(proc):
+                out, err = proc.communicate(input_text, timeout=timeout)
+        except BaseException:             # too long
+            proc.kill()
+            raise
+    return subprocess.CompletedProcess(args, proc.returncode, out, err)
 
 
 def _stream(cmd: Sequence[str], *, cwd, env, timeout, on_line) -> subprocess.CompletedProcess:
@@ -73,16 +89,17 @@ def _stream(cmd: Sequence[str], *, cwd, env, timeout, on_line) -> subprocess.Com
         timer.start()
     tail: deque[str] = deque(maxlen=200)
     try:
-        for line in proc.stdout:
-            line = line.rstrip("\n")
-            try:
-                consumed = on_line(line)
-            except Exception:  # a progress display must never break the job
-                log.debug("progress callback failed", exc_info=True)
-                consumed = False
-            if not consumed and line.strip():
-                tail.append(line)
-        code = proc.wait()
+        with stop.watching(proc):
+            for line in proc.stdout:
+                line = line.rstrip("\n")
+                try:
+                    consumed = on_line(line)
+                except Exception:  # a progress display must never break the job
+                    log.debug("progress callback failed", exc_info=True)
+                    consumed = False
+                if not consumed and line.strip():
+                    tail.append(line)
+            code = proc.wait()
     finally:
         if timer:
             timer.cancel()

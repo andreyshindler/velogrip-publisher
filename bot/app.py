@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import shutil
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -37,6 +38,7 @@ from pipeline import templates
 from pipeline import music as music_lib
 from pipeline import reference
 from pipeline import run as pipeline
+from pipeline import stop
 from pipeline import transcribe as transcribe_lib
 from pipeline import vocab as vocab_lib
 from pipeline.jobs import Job
@@ -86,6 +88,7 @@ class Task:
     captions: list[str] | None = None   # revise: only the caption text, row for row, no new AI plan
     plan: dict | None = None            # revise: the plan as changed in the edit screen, no new AI plan
     cover: float | None = None          # revise / render: the cover chosen with it (second of the new draft)
+    stop: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)   # ✖️ was pressed
 
     @property
     def music_only(self) -> bool:
@@ -224,12 +227,18 @@ def draft_text(state: JobState, result: dict) -> str:
     return head + clip(state.caption or "(ריק)", CAPTION_LIMIT - len(head))
 
 
-async def set_status(bot, chat_id: int, message_id: int | None, text: str) -> float:
+def stop_keyboard(job_id: str) -> InlineKeyboardMarkup:
+    """✖️ under the message that says how the work goes."""
+    return InlineKeyboardMarkup([[InlineKeyboardButton(texts.BTN_STOP, callback_data=f"st:{job_id}")]])
+
+
+async def set_status(bot, chat_id: int, message_id: int | None, text: str,
+                     keyboard: InlineKeyboardMarkup | None = None) -> float:
     """Edits the status message; returns how many seconds Telegram asked to wait (0 when it did not)."""
     if message_id is None:
         return 0.0
     try:
-        await bot.edit_message_text(text, chat_id=chat_id, message_id=message_id)
+        await bot.edit_message_text(text, chat_id=chat_id, message_id=message_id, reply_markup=keyboard)
     except RetryAfter as exc:
         wait = exc.retry_after
         return float(wait.total_seconds() if hasattr(wait, "total_seconds") else wait)
@@ -268,28 +277,31 @@ def _seconds(durations: dict[str, float]) -> str:
     return ", ".join(f"{step} {t:.0f}s" for step, t in durations.items())
 
 
-def _tracked(app: Application, chat_id: int, message_id: int | None, stages: tuple[str, ...], job_id: str):
+def _tracked(app: Application, task: Task, stages: tuple[str, ...]):
     """A Tracker plus the callback the pipeline thread calls; a new step is logged and drawn at once."""
     tracker = Tracker(stages, expected=Timings().load())
     loop = asyncio.get_running_loop()
 
     def report(stage: str, fraction: float | None = None) -> None:
-        if tracker.update(stage, fraction):
-            log.info("%s: step %s", job_id, stage)
-            asyncio.run_coroutine_threadsafe(set_status(app.bot, chat_id, message_id, tracker.text()), loop)
+        if tracker.update(stage, fraction) and not task.stop.is_set():
+            log.info("%s: step %s", task.job_id, stage)
+            asyncio.run_coroutine_threadsafe(set_status(app.bot, task.chat_id, task.status_message_id, tracker.text(),
+                                                        stop_keyboard(task.job_id)), loop)
     return tracker, report
 
 
-async def _redraw(app: Application, chat_id: int, message_id: int | None, tracker: Tracker) -> None:
+async def _redraw(app: Application, task: Task, tracker: Tracker) -> None:
     """Keeps the percentage and the clock moving while a step runs."""
     last = None
     wait = PROGRESS_EVERY
     while True:
         await asyncio.sleep(wait)
+        if task.stop.is_set():                 # "stopping…" stays until it has stopped
+            return
         text = tracker.text()
         wait = PROGRESS_EVERY
-        if text != last:
-            wait += await set_status(app.bot, chat_id, message_id, text)   # flood control: back off
+        if text != last:                       # flood control: back off
+            wait += await set_status(app.bot, task.chat_id, task.status_message_id, text, stop_keyboard(task.job_id))
             last = text
 
 
@@ -297,8 +309,11 @@ async def enqueue(app: Application, task: Task, reply_to: Message | None = None)
     queue: asyncio.Queue = app.bot_data["queue"]
     ahead = queue.qsize() + (1 if app.bot_data.get("busy") else 0)
     text = texts.QUEUED.format(pos=ahead + 1) if ahead else texts.QUEUED_FIRST
-    status = await (reply_to.reply_text(text) if reply_to else app.bot.send_message(task.chat_id, text))
+    keyboard = stop_keyboard(task.job_id)
+    status = await (reply_to.reply_text(text, reply_markup=keyboard) if reply_to else
+                    app.bot.send_message(task.chat_id, text, reply_markup=keyboard))
     task.status_message_id = status.message_id
+    app.bot_data["tasks"][task.job_id] = task
     log.info("queued %s (%d ahead)", task, ahead)
     await queue.put(task)
 
@@ -344,14 +359,19 @@ async def worker(app: Application) -> None:
     queue: asyncio.Queue = app.bot_data["queue"]
     while True:
         task: Task = await queue.get()
+        if task.stop.is_set():                 # stopped while it waited, and taken care of then
+            queue.task_done()
+            continue
         app.bot_data["busy"] = task
+        stop.flag.set(task.stop)
         log.info("started %s", task)
         try:
             await (run_style(app, task) if task.kind == "style" else run_task(app, task))
-        except Exception:  # never let one job kill the worker
+        except (Exception, stop.Stopped):  # never let one job kill the worker
             log.exception("task %s failed", task.job_id)
         finally:
             app.bot_data["busy"] = None
+            app.bot_data["tasks"].pop(task.job_id, None)
             queue.task_done()
 
 
@@ -394,9 +414,9 @@ async def run_task(app: Application, task: Task) -> None:
     stages = (("transcribe",) if rehear else ()) + _stages(task, preview)
     if state.silent:
         stages = _unheard(stages)
-    tracker, progress = _tracked(app, task.chat_id, task.status_message_id, stages, task.job_id)
+    tracker, progress = _tracked(app, task, stages)
     app.bot_data["tracker"] = (task.job_id, tracker)          # the edit screen shows it too
-    redraw = asyncio.create_task(_redraw(app, task.chat_id, task.status_message_id, tracker))
+    redraw = asyncio.create_task(_redraw(app, task, tracker))
     memory.on_wait.set(tracker.waiting)
     ps = _ps(app)
     if task.kind == "render":
@@ -431,10 +451,12 @@ async def run_task(app: Application, task: Task) -> None:
                 result = await asyncio.to_thread(pipeline.draft, job, ps, instruction=state.instruction,
                                                  plan_override=task.plan, progress=progress)
             elif task.captions is not None:          # same edit, the owner's caption text: no new AI plan
+                _keep_plan(job)
                 plan = pipeline.with_caption_rows(job, ps, task.captions)
                 result = await asyncio.to_thread(pipeline.draft, job, ps, instruction=state.instruction,
                                                  plan_override=plan, progress=progress)
             elif task.music_only:                    # same edit, other music / part of it: no new AI plan
+                _keep_plan(job)
                 plan = job.read_json("plan.json")
                 if task.music is not None:
                     plan["music"], plan["music_start"] = task.music, None   # a new track starts at its default
@@ -457,11 +479,15 @@ async def run_task(app: Application, task: Task) -> None:
                 result = await asyncio.to_thread(pipeline.draft, job, ps, feedback=feedback, **plan_kw)
         finally:
             redraw.cancel()
+            stop.flag.set(None)                # what is sent from here on is not part of the job's work
+    except stop.Stopped:
+        await stopped(app, task, state, job)
+        return
     except Exception as exc:
         log.exception("pipeline failed for %s", task.job_id)
         if isinstance(exc, media.MemoryShort):
             if task.kind == "new":
-                await back_to_choosing(app, task, state, job)
+                await back_to_choosing(app, task, state, job, texts.NEW_OUT_OF_MEMORY)
                 return
             exc = texts.OUT_OF_MEMORY
         await task_failed(app, task, state, job, clip(str(exc), 800))
@@ -520,8 +546,55 @@ async def suggest(app: Application, state: JobState) -> None:
         log.warning("no music suggestion for %s: %s", state.job_id, exc)
 
 
-async def back_to_choosing(app: Application, task: Task, state: JobState, job: Job) -> None:
-    """No memory for a new reel: the footage stays, and the pattern question is asked again to retry."""
+async def stopped(app: Application, task: Task, state: JobState, job: Job) -> None:
+    """✖️ while it was being made: one step back, nothing the owner sent is lost."""
+    log.info("stopped %s", task)
+    if task.kind == "new":
+        await back_to_choosing(app, task, state, job, texts.STOPPED_NEW)
+        return
+    if task.kind == "revise" and job.file("draft.mp4").exists():
+        _restore_plan(job)
+        state.status = DRAFT
+        state.save(_jobs_dir(app))
+        await set_status(app.bot, task.chat_id, task.status_message_id, texts.STOPPED_DRAFT)
+        if _song_waits(job):
+            await offer_song(app, state, job)
+        return
+    await set_status(app.bot, task.chat_id, task.status_message_id, texts.STOPPED_BOARD)
+    await send_board(app, state)
+
+
+async def stop_task(app: Application, task: Task) -> None:
+    """The step that runs now is killed (pipeline/stop.py) and run_task does the rest; one that waits for its turn
+    ends here."""
+    log.info("stopping %s", task)
+    task.stop.set()
+    if app.bot_data.get("busy") is task:
+        await set_status(app.bot, task.chat_id, task.status_message_id, texts.STOPPING)
+        return
+    app.bot_data["tasks"].pop(task.job_id, None)
+    job, state = Job.open(_jobs_dir(app), task.job_id), JobState.load(_jobs_dir(app), task.job_id)
+    if task.kind == "style":
+        job.cleanup()
+        await set_status(app.bot, task.chat_id, task.status_message_id, texts.STOPPED_STYLE)
+    elif state is not None:
+        await stopped(app, task, state, job)
+
+
+async def on_stop_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    task = context.bot_data["tasks"].get((query.data or "").partition(":")[2])
+    if task is None or task.status_message_id != query.message.message_id:
+        await query.answer(texts.NOTHING_RUNS)
+        await remove_buttons(context.bot, query.message.chat_id, query.message.message_id)
+        return
+    await query.answer(texts.STOPPING)
+    if not task.stop.is_set():
+        await stop_task(context.application, task)
+
+
+async def back_to_choosing(app: Application, task: Task, state: JobState, job: Job, why: str) -> None:
+    """A new reel that was not planned: the footage stays, and the pattern question is asked again."""
     sources = task.sources or [task.source]
     stems = [f"clip_{i}" for i in range(len(sources))] if task.sources else ["source"]
     kept = []
@@ -530,7 +603,7 @@ async def back_to_choosing(app: Application, task: Task, state: JobState, job: J
         kept.append(str(files[0]) if files else source)
     state.status, state.sources = CHOOSING, kept
     state.save(_jobs_dir(app))
-    await app.bot.send_message(task.chat_id, texts.NEW_OUT_OF_MEMORY,
+    await app.bot.send_message(task.chat_id, why,
                                reply_markup=choose_keyboard(state, pipeline.uploaded_music(job) is not None))
     try:
         await app.bot.delete_message(task.chat_id, task.status_message_id)
@@ -863,10 +936,9 @@ async def run_style(app: Application, task: Task) -> None:
     written from them to save."""
     job = Job.open(_jobs_dir(app), task.job_id)
     writes = _ps(app).editor == "claude"
-    tracker, progress = _tracked(app, task.chat_id, task.status_message_id, STYLE if writes else STYLE[:-1],
-                                 task.job_id)
+    tracker, progress = _tracked(app, task, STYLE if writes else STYLE[:-1])
     proposal, problem = None, ""
-    redraw = asyncio.create_task(_redraw(app, task.chat_id, task.status_message_id, tracker))
+    redraw = asyncio.create_task(_redraw(app, task, tracker))
     memory.on_wait.set(tracker.waiting)
     try:
         try:
@@ -880,6 +952,11 @@ async def run_style(app: Application, task: Task) -> None:
                     problem = texts.OUT_OF_MEMORY if isinstance(exc, media.MemoryShort) else clip(str(exc), 500)
         finally:
             redraw.cancel()
+    except stop.Stopped:
+        log.info("stopped %s", task)
+        await set_status(app.bot, task.chat_id, task.status_message_id, texts.STOPPED_STYLE)
+        job.cleanup()
+        return
     except Exception as exc:
         log.exception("style analysis failed for %s", task.job_id)
         error = texts.OUT_OF_MEMORY if isinstance(exc, media.MemoryShort) else clip(str(exc), 700)
@@ -1161,6 +1238,11 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     gone = context.bot_data["awaiting"].pop(update.effective_chat.id, None)
     if drop_collect(context, update.effective_chat.id):
         await update.effective_message.reply_text(texts.COLLECT_CANCELLED)
+        return
+    busy = context.bot_data.get("busy")
+    if not gone and busy is not None and not busy.stop.is_set():       # nothing else to cancel: the work itself
+        await stop_task(context.application, busy)
+        await update.effective_message.reply_text(texts.STOPPING)
         return
     await update.effective_message.reply_text(texts.CANCELLED if gone else texts.NOTHING_TO_CANCEL)
 
@@ -2959,7 +3041,7 @@ async def cmd_reminder(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def post_init(app: Application) -> None:
-    app.bot_data.update(queue=asyncio.Queue(), busy=None, awaiting={})
+    app.bot_data.update(queue=asyncio.Queue(), busy=None, tasks={}, awaiting={})
     await app.bot.set_my_commands([("help", "איך זה עובד"), ("status", "מה בעבודה ומה מתוזמן"),
                                    ("edit", "מסך העריכה של הרילס הפתוחים"),
                                    ("multi", "ריל אחד מכמה סרטונים"),
@@ -3020,6 +3102,7 @@ def build_app(settings: BotSettings, ps: pipeline_config.Settings) -> Applicatio
     app.add_handler(CallbackQueryHandler(on_remove_button, pattern=r"^(rm:|rmyes:|rmlist$|rmback$)"))
     app.add_handler(CallbackQueryHandler(on_dictated_button, pattern=r"^vc:"))
     app.add_handler(CallbackQueryHandler(on_plan_button, pattern=r"^(tpl|ord|sil|sb|hk|cov|cvs):"))
+    app.add_handler(CallbackQueryHandler(on_stop_button, pattern=r"^st:"))
     app.add_handler(CallbackQueryHandler(on_instagram_button, pattern=r"^(ig|igt|igp|igs):"))
     app.add_handler(CommandHandler("pattern", cmd_pattern))
     app.add_handler(CallbackQueryHandler(on_pattern_button, pattern=r"^pt:"))

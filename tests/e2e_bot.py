@@ -14,12 +14,26 @@ import json
 import os
 import subprocess
 import sys
+import time
 import traceback
 from pathlib import Path
 
 from tests.fake_services import FakeServices
 
 OWNER, STRANGER = 42, 7
+
+
+def tools() -> dict[int, str]:
+    """The programs of the pipeline that run now, by process id."""
+    found = {}
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            name, _, rest = stat.read_text(errors="replace").partition("(")[2].rpartition(")")
+        except OSError:
+            continue
+        if rest.split()[0] != "Z" and any(t in name for t in ("whisper", "ffmpeg", "node", "chrome")):
+            found[int(stat.parent.name)] = name
+    return found
 
 
 def scenario(fake: FakeServices, clip: Path, jobs_dir: Path) -> None:
@@ -36,9 +50,27 @@ def scenario(fake: FakeServices, clip: Path, jobs_dir: Path) -> None:
     said("שלום! אני הבוט של VeloGrip")
     print("✓ /start")
 
-    mark = len(fake.calls)
+    mark = first = len(fake.calls)
     fake.send_video(OWNER, clip, caption="ריל קצר עם כתוביות")
+    def stop_at(step, since, seconds):
+        """✖️ a moment into this step: everything it started has to end."""
+        _, (_, status, _) = said(step, after=since)
+        time.sleep(seconds)
+        running = tools()
+        fake.press(OWNER, buttons(status)["st"], status["_mid"])
+        said("✖️ עצרתי", after=since, timeout=20)
+        time.sleep(0.5)
+        left = running.keys() & tools().keys()         # the storyboard, shown again, has new ones
+        assert running and not left, f"running {running}, left {left}"
+        print(f"✓ stopped while {step}: {len(running)} processes ({', '.join(sorted(set(running.values())))})")
+
     fake.choose(OWNER, "lesson", after=mark)
+    stop_at("מתמלל", mark, 1.5)
+    mark = len(fake.calls) - 2
+    fake.choose(OWNER, "lesson", after=mark)
+    fake.approve(OWNER, after=mark)
+    stop_at("מרנדר", mark, 3)
+    mark = len(fake.calls) - 3
     board = fake.approve(OWNER, after=mark)
     assert "תכנון הריל" in board and "1. " in board, board
     assert any(m == "sendPhoto" and f.get("chat_id") for m, f, _ in fake.calls[mark:]), "no storyboard picture"
@@ -46,11 +78,11 @@ def scenario(fake: FakeServices, clip: Path, jobs_dir: Path) -> None:
     i, (_, draft1, files) = fake.wait_for(lambda m, f, _: m == "sendVideo", after=mark, timeout=900)
     assert files.get("video", 0) > 10_000, files
     assert "טיוטה" in draft1["caption"], draft1["caption"]
-    stages = " ".join(fake.bot_texts(mark))
+    stages = " ".join(fake.bot_texts(first))
     for stage in ("מוריד", "מרנדר", "מתוך 4", "מתוך 2", "▰"):
         assert stage in stages, stages
     assert "הוכנה ב-" in draft1["caption"] and "רינדור" in draft1["caption"], draft1["caption"]
-    low_res = any("⚠️ הסרטון הגיע ב-" in t for t in fake.bot_texts(mark))
+    low_res = any("⚠️ הסרטון הגיע ב-" in t for t in fake.bot_texts(first))
     assert low_res == (os.environ.get("EXPECT_LOW_RES") == "1"), f"low-res note shown: {low_res}"
     btn = buttons(draft1)
     job_id = btn["pub"].split(":")[1]

@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Sequence
 
-from . import media
+from . import media, stop
 from .config import Settings
 from .media import MemoryShort, PipelineError
 
@@ -78,7 +78,7 @@ def find(job_dir: Path, settings: Settings, sources: Sequence[tuple[float, float
             looks.append({"strip": n, "about": about, "lo": round(lo, 3), "hi": round(hi, 3), "file": name,
                           "offset": offset, "image": f"action_{n}.jpg"})
         try:
-            with ThreadPoolExecutor(2) as pool:
+            with ThreadPoolExecutor(2, initializer=stop.flag.set, initargs=(stop.flag.get(),)) as pool:
                 list(pool.map(lambda k: media.strip(job_dir / k["file"], job_dir / k["image"], k["lo"] - k["offset"],
                                                     k["hi"] - k["lo"], FPS, COLUMNS), looks))
             reply, _ = editor.ask_claude(ASK.format(fps=FPS, strips="\n".join(

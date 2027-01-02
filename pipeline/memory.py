@@ -14,6 +14,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Callable, Iterator
 
+from . import stop
 from .media import MemoryShort
 
 log = logging.getLogger(__name__)
@@ -83,6 +84,7 @@ def room(need: int, step: str) -> Iterator[None]:
                 if time.monotonic() - began >= max_wait():
                     raise MemoryShort(f"not enough memory for {step}: {free} MB free, needs {need + MARGIN}")
                 time.sleep(POLL)
+                stop.check()
                 key, free = _take(need)
         finally:
             if report is not None:
