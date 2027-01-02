@@ -35,10 +35,14 @@ class Storyboard(unittest.IsolatedAsyncioTestCase):
         self.clip = root / "clip.mp4"
         self.clip.write_bytes(b"\x00\x00\x00 ftypmp42 fake video")
         self.drafts: list[dict] = []          # the keyword arguments of every pipeline.draft call
+        self.extra: dict = {}                 # what else the editor puts in the plan
+        self.heard: list[bool] = []           # `speech` of every pipeline.prepare call
         self.error = None
 
-        def fake_prepare(job, source, settings, progress=None):
-            meta = {"source": Path(source).name, "info": INFO, "speech": pipeline_run.SPEECH_ENGINE}
+        def fake_prepare(job, source, settings, speech=True, progress=None):
+            self.heard.append(speech)
+            meta = {"source": Path(source).name, "info": INFO, "speech": pipeline_run.SPEECH_ENGINE,
+                    "silent": not speech}
             job.write_json("meta.json", meta)
             job.write_json("transcript.json", [])
             return meta
@@ -48,7 +52,7 @@ class Storyboard(unittest.IsolatedAsyncioTestCase):
             if self.error:
                 raise RuntimeError(self.error)
             data = kw.get("plan_override") or {"segments": SEGMENTS, "order": "sent", "outro": True,
-                                               "summary": "שלושה שוטים"}
+                                               "summary": "שלושה שוטים", **self.extra}
             job.write_json("plan.json", data)
             if kw.get("plan_only"):
                 return {"plan_only": True}
@@ -101,6 +105,12 @@ class Storyboard(unittest.IsolatedAsyncioTestCase):
     async def said(self, part, after=0):
         _, (_, fields, _) = await self.wait(lambda m, f, _: part in (f.get("text") or f.get("caption") or ""), after)
         return fields
+
+    def buttons(self, fields):
+        return [b for row in json.loads(fields["reply_markup"])["inline_keyboard"] for b in row]
+
+    def labels(self, fields):
+        return "|".join(b["text"] for b in self.buttons(fields))
 
     async def board(self, after=0):
         return await self.said("תכנון הריל", after)
@@ -275,6 +285,81 @@ class Storyboard(unittest.IsolatedAsyncioTestCase):
         await self.board(mark)
         self.assertEqual(self.drafts[0]["template"], "lesson")
 
+    async def test_no_speech_skips_the_transcription(self):
+        mark = len(self.fake.calls)
+        self.fake.send_video(OWNER, self.clip)
+        asked = await self.said("איזו תבנית", mark)
+        self.assertNotIn("איזה חלק מהשיר", self.labels(asked), "there is no song")
+        for choice, shown in (("1", "✓ 🔇 בלי דיבור"), ("0", "🔇 בלי דיבור"), ("1", "✓ 🔇 בלי דיבור")):
+            mark = len(self.fake.calls)
+            self.fake.press(OWNER, f"sil:{self.state()[1]['job_id']}:{choice}", asked["_mid"])
+            _, (_, redrawn, _) = await self.wait(lambda m, f, _: m == "editMessageReplyMarkup", mark)
+            self.assertTrue(any(b.startswith(shown) for b in self.labels(redrawn).split("|")), self.labels(redrawn))
+        self.press(asked, "tpl:", ":lesson")
+        await self.said("📚 שיעור · 🔇 בלי דיבור", mark)
+        board = await self.board(mark)
+        self.assertEqual(self.heard, [False])
+        self.assertIn("🔇 בלי תמלול ובלי כתוביות", board["text"])
+        self.press(board, "sb:", ":ok")
+        draft = await self.video(mark)
+        self.press(draft, "subs:")
+        await self.said("לא תומלל", mark)
+
+    async def test_speech_is_transcribed_unless_told(self):
+        await self.new_board()
+        self.assertEqual(self.heard, [True])
+
+    async def test_part_of_the_song_before_there_is_a_draft(self):
+        song = Path(self.tmp.name) / "song.mp3"
+        song.write_bytes(b"ID3 song")
+        self.fake.send_audio(OWNER, song, title="Flow")
+        got = await self.said("קיבלתי את")
+        where = next(b["callback_data"] for b in self.buttons(got) if "איזה חלק" in b["text"])
+        self.fake.press(OWNER, where, got["_mid"])
+        await self.said("מאיפה להתחיל")
+        self.fake.send_text(OWNER, "1:20")                               # while the song waits for a reel
+        await self.said("נבחר: מ-1:20")
+        mark = len(self.fake.calls)
+        self.fake.send_video(OWNER, self.clip)                            # the song goes with the clip
+        asked = await self.said("איזו תבנית", mark)
+        job = self.state()[0]
+        kept = lambda: json.loads(job.joinpath("music_upload.json").read_text())
+        self.assertEqual(kept(), {"name": "Flow", "start": 80.0})
+        self.assertIn("איזה חלק מהשיר", self.labels(asked))
+        self.fake.press(OWNER, where.replace("mcut", "mpt") + ":30", got["_mid"])   # the song's old buttons
+        await self.said("נבחר: מ-0:30", mark)
+        self.assertEqual(kept()["start"], 30.0)
+        self.press(asked, "mcut:")
+        await self.said("מאיפה להתחיל", mark)
+        self.fake.send_text(OWNER, "ריל על פניות")                       # not a time: the reel's instruction
+        await self.said("📝 ההנחיה: ריל על פניות", mark)
+
+        with mock.patch.dict(self.extra, music="uploaded"):
+            self.press(asked, "tpl:", ":lesson")
+            board = await self.board(mark)
+        self.assertIn("🎵 מוזיקה: Flow (מ-0:30)", board["text"])
+        mark = len(self.fake.calls)
+        self.press(board, "mcut:")
+        part = await self.said("מאיפה להתחיל", mark)
+        self.press(part, "mpt:", ":L")
+        await self.said("נבחר: החלק הכי חזק", mark)
+        self.assertEqual((kept()["start"], self.plan()["music_start"]), ("loudest", "loudest"))
+        self.assertEqual(len(self.drafts), 1, "nothing was made again")
+        self.press(board, "sb:", ":ok")
+        await self.video(mark)
+        self.assertEqual(self.drafts[-1]["plan_override"]["music_start"], "loudest")
+
+    async def test_an_old_songs_button_leaves_the_next_song_alone(self):
+        song = Path(self.tmp.name) / "song.mp3"
+        song.write_bytes(b"ID3 song")
+        self.fake.send_audio(OWNER, song, title="Flow")
+        old = await self.said("קיבלתי את")
+        mark = len(self.fake.calls)
+        self.fake.send_audio(OWNER, song, title="Other")
+        await self.said("Other", mark)
+        self.press(old, "mcut:")
+        await self.wait(lambda m, f, _: m == "answerCallbackQuery" and "אין שיר שמחכה" in f.get("text", ""), mark)
+
     async def test_cover_is_published(self):
         board = await self.new_board()
         mark = len(self.fake.calls)
@@ -373,7 +458,7 @@ class Storyboard(unittest.IsolatedAsyncioTestCase):
     async def test_no_memory_for_a_new_reel_keeps_the_footage(self):
         from pipeline.media import MemoryShort
 
-        def short(job, source, settings, progress=None):
+        def short(job, source, settings, speech=True, progress=None):
             Path(source).replace(job.file("source.mp4"))       # the pipeline renames the upload first
             raise MemoryShort("not enough memory")
         with mock.patch.object(pipeline_run, "prepare", short):

@@ -27,6 +27,7 @@ class JobState:
     template: str = ""                 # pipeline/templates.py
     pattern: str = ""                  # template "custom": the owner's pattern as it was when chosen
     order: str = "auto"                # auto | sent | editor: may the editor move shots around?
+    silent: bool = False               # the owner said nobody speaks in it: no transcription, no captions
     board_message_id: int | None = None                # the storyboard waiting for approval
     cover: float | None = None         # second of the draft used as the reel's cover picture
     took: dict[str, float] = field(default_factory=dict)   # planning steps' seconds, for "made in"

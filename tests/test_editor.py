@@ -100,6 +100,15 @@ class Workbench(unittest.TestCase):
     def shown(self):
         return workbench.snapshot(self.job, self.settings)
 
+    def test_the_part_chosen_before_there_is_a_draft(self):
+        self.plan(music="uploaded")
+        self.job.file("music_upload.mp3").write_bytes(b"ID3 song")
+        for start in (80.0, "loudest"):
+            self.job.write_json("music_upload.json", {"name": "Flow", "start": start})
+            self.assertEqual(self.shown()["music"]["start"], start)
+        self.job.write_json("draft.json", {"music_from": 12.5})       # what really plays in the draft
+        self.assertEqual(self.shown()["music"]["start"], 12.5)
+
     def test_what_the_page_gets(self):
         shown = self.shown()
         self.assertEqual([(s["start"], s["end"], s["mute"]) for s in shown["shots"]],

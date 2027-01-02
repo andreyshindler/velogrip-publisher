@@ -137,8 +137,9 @@ def retranscribe(job: Job, settings: config.Settings, *, progress: Progress = _n
 
 
 def prepare(job: Job, source: str, settings: config.Settings, *, language: str | None = None,
-            transcript: Path | None = None, progress: Progress = _noop) -> dict:
-    """Download/copy the footage, probe it, transcribe it, make the frame grid. Saved in the job folder."""
+            transcript: Path | None = None, speech: bool = True, progress: Progress = _noop) -> dict:
+    """Download/copy the footage, probe it, transcribe it, make the frame grid. Saved in the job folder.
+    speech=False: the owner said nobody speaks in it, so it is not transcribed (the longest step)."""
     t0 = time.monotonic()
     progress("download")
     src = download.fetch(source, job.path, _within(progress, "download"))
@@ -149,7 +150,7 @@ def prepare(job: Job, source: str, settings: config.Settings, *, language: str |
     spoken, also = language or settings.language, []
     if transcript is not None:                       # tests / re-runs: reuse a transcript
         words = transcribe.load(transcript)
-    elif info.has_audio:
+    elif info.has_audio and speech:
         progress("transcribe")
         words, spoken, also = _hear(job, settings, src, info, language, _within(progress, "transcribe"))
     else:
@@ -159,7 +160,7 @@ def prepare(job: Job, source: str, settings: config.Settings, *, language: str |
     progress("frames")
     interval = media.contact_sheet(src, job.file("contact.jpg"), info.duration, shake=job.file("shake.trf"))
     meta = {"source": src.name, "info": info.to_dict(), "contact_interval": interval, "language": spoken,
-            "also": also, "shake": _shake(job, info), "speech": SPEECH_ENGINE,
+            "also": also, "shake": _shake(job, info), "speech": SPEECH_ENGINE, "silent": not speech,
             "words": len(words), "prepare_seconds": round(time.monotonic() - t0, 1)}
     job.write_json("meta.json", meta)
     log.info("prepared %s: %.1fs %s, %d words", src.name, info.duration, info.orientation, len(words))
@@ -172,7 +173,7 @@ SHEET_FRAMES = 36                   # frames over all the contact sheets of a se
 
 
 def prepare_many(job: Job, sources: list[str], settings: config.Settings, *, language: str | None = None,
-                 progress: Progress = _noop) -> dict:
+                 speech: bool = True, progress: Progress = _noop) -> dict:
     """Several clips for one reel: they become one timeline (clip 1, then clip 2 …) that the editor
     cuts like a single source; the cut takes each piece from its own file. One transcript, one
     contact sheet per clip with timeline times."""
@@ -195,7 +196,7 @@ def prepare_many(job: Job, sources: list[str], settings: config.Settings, *, lan
 
     for c in clips:
         c["language"] = language or settings.language
-    if any(i.has_audio for i in infos):
+    if speech and any(i.has_audio for i in infos):
         progress("transcribe")
         words = _hear_many(job, settings, clips, infos, language, _within(progress, "transcribe"))
     else:
@@ -216,7 +217,7 @@ def prepare_many(job: Job, sources: list[str], settings: config.Settings, *, lan
                          has_audio=any(i.has_audio for i in infos), video_codec=first.video_codec,
                          pix_fmt=first.pix_fmt, audio_codec=first.audio_codec)
     meta = {"source": None, "clips": clips, "info": combined.to_dict(),
-            "contact_interval": min(c["interval"] for c in clips), "speech": SPEECH_ENGINE,
+            "contact_interval": min(c["interval"] for c in clips), "speech": SPEECH_ENGINE, "silent": not speech,
             "words": len(words), "prepare_seconds": round(time.monotonic() - t0, 1)}
     job.write_json("meta.json", meta)
     log.info("prepared %d clips, %.1fs together, %d words", len(clips), offset, len(words))
@@ -309,7 +310,7 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
                                 uploaded_music=uploaded is not None, tracks=tracks, clips=clips,
                                 order=resolve_order(order, meta, words), template=template, pattern=pattern,
                                 language=meta.get("language", ""), also=meta.get("also", []),
-                                shake=meta.get("shake"))
+                                shake=meta.get("shake"), silent=bool(meta.get("silent")))
     quiet_effects(plan, words)
     if plan_override is None and previous is not None and plan.music == previous.music and plan.music_start is None:
         plan.music_start = previous.music_start          # a re-edit keeps the chosen part of the same track
@@ -331,6 +332,7 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
 
     progress("cut")
     inputs, pieces = cut_list(job, meta, plan)
+    log.info("cutting %d shots, %d of them stabilized", len(plan.segments), sum(s.stabilize for s in plan.segments))
     with memory.room(memory.CUT, "the cut"):
         duration = media.cut_pieces(inputs, job.file("edit.mp4"), pieces, progress=_within(progress, "cut"))
         if settings.voice_clean and info.has_audio and plan.original_volume > 0.01:

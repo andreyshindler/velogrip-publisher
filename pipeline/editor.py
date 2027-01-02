@@ -171,6 +171,13 @@ def clips_section(clips: list[dict], words: list[Word]) -> str:
     return SOURCE_CLIPS.format(n=len(clips), clip_lines="\n".join(lines), transcript=as_timed_text(words))
 
 
+SILENT_NOTE = """
+## No speech in this reel
+The owner said that nobody speaks in it, so the sound was not transcribed: that is why the transcript is empty. \
+No captions (`captions`: false, `caption_lines`: []). If there are voices in the footage, they do not matter.
+"""
+
+
 def music_rule(uploaded: bool, tracks: list[str]) -> str:
     """What the editor may put in `music`, given what is available."""
     parts = []
@@ -273,11 +280,11 @@ def build_prompt(*, instruction: str, info: MediaInfo, words: list[Word], interv
                  uploaded_music: bool = False, tracks: list[str] | None = None,
                  clips: list[dict] | None = None, order: str = "sent", template: str = "",
                  pattern: str = "", language: str = "", also: Sequence[str] = (),
-                 shake: Sequence[float] | None = None) -> str:
+                 shake: Sequence[float] | None = None, silent: bool = False) -> str:
     order_rule = ORDER_EDITOR if order == "editor" else ORDER_SENT
     chosen = templates.brief(template, pattern)
     chosen = f"\n## The pattern the owner chose\n{chosen}\n" if chosen else ""
-    chosen = language_note(clips, language, also) + chosen
+    chosen = (SILENT_NOTE if silent else language_note(clips, language, also)) + chosen
     revision = ""
     if previous is not None:
         revision = REVISION.format(previous=json.dumps(previous.to_dict(), ensure_ascii=False),
@@ -384,7 +391,7 @@ def make_plan(*, job_dir: Path, settings: Settings, instruction: str, info: Medi
               feedback: str = "", uploaded_music: bool = False, tracks: list[str] | None = None,
               clips: list[dict] | None = None, order: str = "sent", template: str = "",
               pattern: str = "", language: str = "", also: Sequence[str] = (),
-              shake: Sequence[float] | None = None) -> EditPlan:
+              shake: Sequence[float] | None = None, silent: bool = False) -> EditPlan:
     cuts = [c["offset"] for c in clips or []][1:]
     if settings.editor != "claude":
         target = previous.duration if previous else min(max_seconds, 30.0)
@@ -403,7 +410,8 @@ def make_plan(*, job_dir: Path, settings: Settings, instruction: str, info: Medi
     prompt = build_prompt(instruction=instruction, info=info, words=words, interval=interval,
                           max_seconds=max_seconds, previous=previous, feedback=feedback,
                           uploaded_music=uploaded_music, tracks=tracks, clips=clips, order=order,
-                          template=template, pattern=pattern, language=language, also=also, shake=shake)
+                          template=template, pattern=pattern, language=language, also=also, shake=shake,
+                          silent=silent)
     note = vocab.editor_note()
     if note:
         prompt += "\n\n" + note

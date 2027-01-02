@@ -170,13 +170,16 @@ def snapshot(job: Job, settings: config.Settings) -> dict:
                       "clip": pieces[0].input + 1 if several and pieces else None})
     draft = job.read_json("draft.json") if job.file("draft.json").exists() else {}
     uploaded = pipeline.uploaded_music(job)
+    start = plan.music_start
+    if start is None:                                    # not chosen in the plan: what the track came with
+        start = draft.get("music_from") if draft else pipeline.upload_start(job) if plan.music == music_mod.UPLOADED else 0
     return {
         "shots": shots, "lines": lines, "captions": plan.captions, "position": plan.caption_position,
         "hook": plan.hook, "hook_seconds": plan.hook_seconds,
         "outro": plan_mod.OUTRO_SECONDS if plan.outro else 0,
         "outro_text": settings.brand.get("outro_text", "ונפגש בשבילים"), "handle": settings.brand.get("handle", ""),
         "music": {"choice": plan.music, "volume": plan.music_volume, "beat": plan.beat_sync,
-                  "start": plan.music_start if plan.music_start is not None else draft.get("music_from", 0.0),
+                  "start": start or 0.0,
                   "uploaded": (pipeline.upload_name(job) or "") if uploaded else None,
                   "tracks": [t.name for t in music_mod.library(settings.music_dir)]},
         "limits": {"max": settings.max_seconds, "min": plan_mod.MIN_REEL, "shot": plan_mod.MIN_SEGMENT,

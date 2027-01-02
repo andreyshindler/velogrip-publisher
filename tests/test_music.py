@@ -398,6 +398,29 @@ class WhichDraft(BotCase):
         self.assertTrue((self.music / "library" / "Flow.mp3").exists())
         self.assertEqual(self.started, [])
 
+    async def test_listen_to_parts_of_the_waiting_song(self):
+        mid, buttons = await self.sent_track()
+        self.fake.press(OWNER, next(b["callback_data"] for b in buttons if b["text"] == "⏭️ לריל הבא"), mid)
+        _, (_, kept, _) = await self.said("ייכנס לריל הבא")
+        cut = json.loads(kept["reply_markup"])["inline_keyboard"][0][0]["callback_data"]
+        self.assertLessEqual(len(cut.encode()), 64)
+
+        def previews(src, folder, duration):
+            self.assertEqual((src, duration), (self.music / "next" / "next.mp3", 20.0))
+            folder.mkdir()
+            (folder / "p.mp3").write_bytes(b"ID3 part")
+            return [music.Preview(70, 90, folder / "p.mp3", True)]
+        with mock.patch.object(self.bot_app.music_lib, "previews", previews):
+            self.fake.press(OWNER, cut.replace("mcut", "mprev"), mid)
+            await self.said("לחץ ✅ על הקטע")
+        sent = next(f for m, f, _ in self.fake.calls if m == "sendAudio")
+        self.fake.press(OWNER, json.loads(sent["reply_markup"])["inline_keyboard"][0][0]["callback_data"], sent["_mid"])
+        await self.said("נבחר: מ-1:10")
+        self.assertEqual(json.loads((self.music / "next" / "next.json").read_text()),
+                         {"name": "Flow", "later": True, "start": 70.0})
+        self.assertFalse((self.music / "next" / "previews").exists())
+        self.assertEqual(self.started, [])
+
     async def test_keep_for_next_and_drop(self):
         mid, buttons = await self.sent_track()
         self.fake.press(OWNER, next(b["callback_data"] for b in buttons if b["text"] == "⏭️ לריל הבא"), mid)

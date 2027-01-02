@@ -352,6 +352,10 @@ def _stages(task: Task, preview: bool) -> tuple[str, ...]:
     return PLAN if preview else REVISE
 
 
+def _unheard(stages: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(s for s in stages if s != "transcribe")
+
+
 def _keep_plan(job: Job) -> None:
     """Before a draft is re-planned: remember its plan, for when the new one is cancelled."""
     if job.file("draft.mp4").exists() and not job.file("plan_prev.json").exists() and job.file("plan.json").exists():
@@ -377,6 +381,8 @@ async def run_task(app: Application, task: Task) -> None:
     rehear = (task.kind == "revise" and not task.quick
               and pipeline.speech_outdated(job))
     stages = (("transcribe",) if rehear else ()) + _stages(task, preview)
+    if state.silent:
+        stages = _unheard(stages)
     tracker, progress = _tracked(app, task.chat_id, task.status_message_id, stages, task.job_id)
     app.bot_data["tracker"] = (task.job_id, tracker)          # the edit screen shows it too
     redraw = asyncio.create_task(_redraw(app, task.chat_id, task.status_message_id, tracker))
@@ -391,9 +397,11 @@ async def run_task(app: Application, task: Task) -> None:
         try:
             if task.kind == "new":
                 if task.sources:
-                    meta = await asyncio.to_thread(pipeline.prepare_many, job, task.sources, ps, progress=progress)
+                    meta = await asyncio.to_thread(pipeline.prepare_many, job, task.sources, ps,
+                                                   speech=not state.silent, progress=progress)
                 else:
-                    meta = await asyncio.to_thread(pipeline.prepare, job, task.source, ps, progress=progress)
+                    meta = await asyncio.to_thread(pipeline.prepare, job, task.source, ps,
+                                                   speech=not state.silent, progress=progress)
                 warning = low_resolution_warning(meta)
                 if warning:
                     try:
@@ -493,7 +501,8 @@ async def back_to_choosing(app: Application, task: Task, state: JobState, job: J
         kept.append(str(files[0]) if files else source)
     state.status, state.sources = CHOOSING, kept
     state.save(_jobs_dir(app))
-    await app.bot.send_message(task.chat_id, texts.NEW_OUT_OF_MEMORY, reply_markup=choose_keyboard(state))
+    await app.bot.send_message(task.chat_id, texts.NEW_OUT_OF_MEMORY,
+                               reply_markup=choose_keyboard(state, pipeline.uploaded_music(job) is not None))
     try:
         await app.bot.delete_message(task.chat_id, task.status_message_id)
     except TelegramError:
@@ -519,18 +528,21 @@ async def task_failed(app: Application, task: Task, state: JobState, job: Job, e
 
 
 # ------------------------------------------------------------------------------- storyboard
-def board_keyboard(job_id: str) -> InlineKeyboardMarkup:
+def board_keyboard(job_id: str, has_music: bool = False) -> InlineKeyboardMarkup:
+    part = [[part_button(job_id)]] if has_music else []
     if web.live:
         return InlineKeyboardMarkup([
             [web.button(job_id)],
             [InlineKeyboardButton(texts.BTN_BOARD_OK, callback_data=f"sb:{job_id}:ok"),
              InlineKeyboardButton(texts.BTN_BOARD_PLAIN, callback_data=f"sb:{job_id}:fx")],
+            *part,
             [InlineKeyboardButton(texts.BTN_CANCEL_COLLECT, callback_data=f"sb:{job_id}:x")],
         ])
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(texts.BTN_BOARD_OK, callback_data=f"sb:{job_id}:ok")],
         [InlineKeyboardButton(texts.BTN_BOARD_ORDER, callback_data=f"sb:{job_id}:ord"),
          InlineKeyboardButton(texts.BTN_BOARD_PLAIN, callback_data=f"sb:{job_id}:fx")],
+        *part,
         [InlineKeyboardButton(texts.BTN_CANCEL_COLLECT, callback_data=f"sb:{job_id}:x")],
     ])
 
@@ -552,6 +564,8 @@ def speech_note(job: Job, main: str) -> str:
     if not job.file("meta.json").exists():
         return ""
     meta = job.read_json("meta.json")
+    if meta.get("silent"):
+        return texts.SPEECH_SKIPPED
     spoken, also = pipeline.languages(meta), pipeline.also_spoken(meta)
     rows = []
     for code in sorted({c for c in spoken if c} | {c for more in also for c in more}):
@@ -585,6 +599,17 @@ def board_text(plan, shots: list[dict], draft_number: int | None, speech: str = 
     return clip("\n".join(lines), 4000 - len(texts.BOARD_FOOT)) + "\n\n" + texts.BOARD_FOOT
 
 
+def song_line(job: Job, ps, plan) -> str:
+    """The song of a reel that is not made yet, and the part of it that will play; "" without one."""
+    track, name = pipeline.job_track(job, ps)
+    if track is None:
+        return ""
+    start = plan.music_start
+    if start is None and plan.music == music_lib.UPLOADED:
+        start = pipeline.upload_start(job)
+    return texts.DRAFT_MUSIC.format(name=name, part=f" ({part_label(start)})" if start else "")
+
+
 async def send_board(app: Application, state: JobState, note: str = "") -> None:
     """Shows the planned shots and waits (status REVIEW) for ✅ or a change."""
     jobs_dir = _jobs_dir(app)
@@ -600,8 +625,10 @@ async def send_board(app: Application, state: JobState, note: str = "") -> None:
         await app.bot.send_photo(state.chat_id, photo=fh, read_timeout=120, write_timeout=300)
     number = state.revisions + 2 if state.draft_message_id else None
     speech = speech_note(job, ps.language)
-    msg = await app.bot.send_message(state.chat_id, board_text(plan, shots, number, speech),
-                                     reply_markup=board_keyboard(state.job_id))
+    music = song_line(job, ps, plan)
+    msg = await app.bot.send_message(
+        state.chat_id, board_text(plan, shots, number, "\n".join(filter(None, (speech, music)))),
+        reply_markup=board_keyboard(state.job_id, bool(music)))
     fresh = JobState.load(jobs_dir, state.job_id)    # a button may have been pressed while we were sending
     if fresh is None:
         return
@@ -613,7 +640,16 @@ async def send_board(app: Application, state: JobState, note: str = "") -> None:
 
 
 # ------------------------------------------------------------------------------- choosing the pattern
-def choose_keyboard(state: JobState) -> InlineKeyboardMarkup:
+def part_button(place: str) -> InlineKeyboardButton:
+    """✂️: which part of the song plays. `place` is a job, or the song that waits for one (song_place)."""
+    return InlineKeyboardButton(texts.BTN_MUSIC_PART, callback_data=f"mcut:{place}")
+
+
+def has_own_song(jobs_dir: Path, job_id: str) -> bool:
+    return pipeline.uploaded_music(Job.open(jobs_dir, job_id)) is not None
+
+
+def choose_keyboard(state: JobState, has_song: bool) -> InlineKeyboardMarkup:
     def button(name: str) -> InlineKeyboardButton:
         return InlineKeyboardButton(texts.TEMPLATE_NAMES[name], callback_data=f"tpl:{state.job_id}:{name}")
 
@@ -626,6 +662,10 @@ def choose_keyboard(state: JobState) -> InlineKeyboardMarkup:
         rows.append([InlineKeyboardButton(("✓ " if state.order == key else "") + name,
                                           callback_data=f"ord:{state.job_id}:{key}")
                      for key, name in texts.ORDER_NAMES.items()])
+    rows.append([InlineKeyboardButton(("✓ " if state.silent else "") + texts.BTN_SILENT,
+                                      callback_data=f"sil:{state.job_id}:{0 if state.silent else 1}")])
+    if has_song:
+        rows.append([part_button(state.job_id)])
     rows.append([InlineKeyboardButton(texts.BTN_CANCEL_COLLECT, callback_data=f"tpl:{state.job_id}:cancel")])
     return InlineKeyboardMarkup(rows)
 
@@ -639,11 +679,11 @@ async def offer(app: Application, job_id: str, sources: list[str], reply_to_msg:
     state.status, state.sources = CHOOSING, list(sources)
     state.save(jobs_dir)
     text = texts.CHOOSE + (texts.CHOOSE_ORDER if len(sources) > 1 else "")
-    await reply_to_msg.reply_text(text, reply_markup=choose_keyboard(state))
+    await reply_to_msg.reply_text(text, reply_markup=choose_keyboard(state, has_own_song(jobs_dir, job_id)))
 
 
 async def on_plan_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Pattern and order (tpl, ord), the storyboard (sb) and the cover picture (cov, cvs)."""
+    """Pattern, order and no speech (tpl, ord, sil), the storyboard (sb) and the cover picture (cov, cvs)."""
     query = update.callback_query
     action, job_id, choice = ((query.data or "").split(":", 2) + [""])[:3]
     jobs_dir = _jobs_dir(context)
@@ -652,7 +692,7 @@ async def on_plan_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await query.answer(texts.GONE, show_alert=True)
         await remove_buttons(context.bot, query.message.chat_id, query.message.message_id)
         return
-    wanted = {"tpl": (CHOOSING,), "ord": (CHOOSING,), "sb": (REVIEW,), "cov": (DRAFT, SCHEDULED),
+    wanted = {"tpl": (CHOOSING,), "ord": (CHOOSING,), "sil": (CHOOSING,), "sb": (REVIEW,), "cov": (DRAFT, SCHEDULED),
               "cvs": (DRAFT, SCHEDULED)}[action]
     if state.status not in wanted:
         busy = state.status in (QUEUED, WORKING, PUBLISHING)
@@ -673,7 +713,12 @@ async def on_plan_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if choice in texts.ORDER_NAMES and choice != state.order:
             state.order = choice
             state.save(jobs_dir)
-            await query.edit_message_reply_markup(reply_markup=choose_keyboard(state))
+            await query.edit_message_reply_markup(reply_markup=choose_keyboard(state, has_own_song(jobs_dir, job_id)))
+    elif action == "sil":
+        if state.silent != (choice == "1"):
+            state.silent = choice == "1"
+            state.save(jobs_dir)
+            await query.edit_message_reply_markup(reply_markup=choose_keyboard(state, has_own_song(jobs_dir, job_id)))
     elif action == "tpl":
         if choice == "cancel":
             job.cleanup()
@@ -681,7 +726,8 @@ async def on_plan_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             return
         own = None if choice in templates.TEMPLATES else prefs.find_pattern(choice)
         if own is None and choice not in templates.TEMPLATES:       # deleted since the question was asked
-            await query.message.reply_text(texts.PATTERN_GONE, reply_markup=choose_keyboard(state))
+            await query.message.reply_text(texts.PATTERN_GONE,
+                                           reply_markup=choose_keyboard(state, has_own_song(jobs_dir, job_id)))
             return
         take_waiting_music(context, job)
         sources, state.sources = state.sources, []
@@ -689,7 +735,8 @@ async def on_plan_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         state.status = QUEUED
         state.save(jobs_dir)
         await query.edit_message_text(texts.CHOSEN.format(name=f"📌 {own['name']}" if own
-                                                          else texts.TEMPLATE_NAMES[choice]))
+                                                          else texts.TEMPLATE_NAMES[choice])
+                                      + (texts.CHOSEN_SILENT if state.silent else ""))
         task = (Task(job_id, chat_id, "new", source=sources[0]) if len(sources) == 1 else
                 Task(job_id, chat_id, "new", sources=sources))
         await enqueue(app, task, query.message)
@@ -1402,6 +1449,23 @@ async def handle_text(context: ContextTypes.DEFAULT_TYPE, msg: Message, text: st
     pending = context.bot_data["awaiting"].pop(msg.chat_id, None)
     if pending and pending[0] == "cover" and music_offset(text) is None:
         pending = None                       # not a time: the owner moved on from the cover question
+    if pending and pending[0] == "music_start":
+        place, state, track, name = find_song(context, pending[1])
+        pending = (pending[0], place)
+        if state is None or takes_song(state):           # nothing rendered yet: only remember the part
+            start = music_offset(text, from_top=True)
+            if start is not None:
+                if track is None:
+                    await msg.reply_text(texts.MUSIC_NOTHING_WAITING)
+                    return
+                set_song_part(context, state, track, name, start)
+                await msg.reply_text(texts.MUSIC_PART_SET.format(part=part_label(start), name=name))
+                return
+            if re.fullmatch(r"\s*[\d:.,]+\s*", text):    # a time, written in a way that is not clear
+                context.bot_data["awaiting"][msg.chat_id] = pending
+                await msg.reply_text(texts.MUSIC_PART_BAD)
+                return
+            pending = None                               # the owner moved on: the reel's instruction, for example
     if pending:
         kind, job_id = pending
         if kind.startswith("pattern_"):                    # about a pattern, not a reel
@@ -1547,7 +1611,7 @@ async def handle_text(context: ContextTypes.DEFAULT_TYPE, msg: Message, text: st
             choosing.instruction = f"{choosing.instruction}\n{text}".strip()
             choosing.save(jobs_dir)
             await msg.reply_text(texts.NOTE_ADDED.format(text=clip(choosing.instruction, 500)),
-                                 reply_markup=choose_keyboard(choosing))
+                                 reply_markup=choose_keyboard(choosing, has_own_song(jobs_dir, choosing.job_id)))
             return
         board = _newest(jobs_dir, msg.chat_id, REVIEW)
         drafts = open_drafts(jobs_dir)
@@ -1608,7 +1672,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             log.warning("caption rows for %s: %s", job_id, exc)
             rows = []
         if not rows:
-            await query.message.reply_text(texts.SUBS_NONE)
+            await query.message.reply_text(texts.SUBS_SILENT if state.silent else texts.SUBS_NONE)
             return
         awaiting[chat_id] = ("subs", job_id)
         await query.message.reply_text(texts.SUBS_ASK.format(n=len(rows)))
@@ -1700,16 +1764,18 @@ def take_waiting_music(context, job: Job) -> bool:
     return take_next_music(context, job)
 
 
+def takes_song(st: JobState) -> bool:
+    """True while a song, or another part of it, needs no new render: nothing was rendered yet."""
+    if st.status in (CHOOSING, REVIEW):
+        return True
+    return (prefs.preview() and st.status in (QUEUED, WORKING)
+            and st.draft_message_id is None and st.board_message_id is None)
+
+
 def reel_in_the_making(jobs_dir: Path, chat_id: int) -> JobState | None:
     """The newest reel that will still take a song: waiting for the pattern or for ✅ on its shots, or
     being planned towards them."""
-    def takes(st: JobState) -> bool:
-        if st.status in (CHOOSING, REVIEW):
-            return True
-        return (prefs.preview() and st.status in (QUEUED, WORKING)
-                and st.draft_message_id is None and st.board_message_id is None)
-
-    found = [st for st in all_states(jobs_dir) if st.chat_id == chat_id and takes(st)]
+    found = [st for st in all_states(jobs_dir) if st.chat_id == chat_id and takes_song(st)]
     return max(found, key=lambda st: st.created, default=None)
 
 
@@ -1733,9 +1799,10 @@ def draft_label(st: JobState, tz) -> str:
     return f"{mark}{when} · {what}"
 
 
-def where_keyboard(drafts: list[JobState], tz) -> InlineKeyboardMarkup:
-    """Under "קיבלתי את השיר": which draft gets it (or the next reel, or the library)."""
-    rows = [[InlineKeyboardButton(draft_label(st, tz), callback_data=f"mt:{st.job_id}")] for st in drafts[:8]]
+def where_keyboard(drafts: list[JobState], tz, name: str) -> InlineKeyboardMarkup:
+    """Under "קיבלתי את השיר": which part of it, and which draft gets it (or the next reel, or the library)."""
+    rows = [[part_button(song_place(name))]]
+    rows += [[InlineKeyboardButton(draft_label(st, tz), callback_data=f"mt:{st.job_id}")] for st in drafts[:8]]
     rows.append([InlineKeyboardButton(texts.BTN_NEXT_REEL, callback_data="mk"),
                  InlineKeyboardButton(texts.BTN_TO_LIBRARY, callback_data="ml")])
     rows.append([InlineKeyboardButton(texts.BTN_DROP_TRACK, callback_data="mc")])
@@ -1845,7 +1912,8 @@ async def store_music(context: ContextTypes.DEFAULT_TYPE, msg: Message, caption:
         job = Job.open(jobs_dir, state.job_id)
         job.write_json(f"{pipeline.UPLOAD_STEM}.json", _track_info(title, start))
         use_uploaded_music(job)
-        await msg.reply_text(texts.MUSIC_INTO_REEL)
+        await msg.reply_text(texts.MUSIC_INTO_REEL,
+                             reply_markup=InlineKeyboardMarkup([[part_button(state.job_id)]]))
     elif state is not None:
         Job.open(jobs_dir, state.job_id).write_json(f"{pipeline.UPLOAD_STEM}.json", _track_info(title, start))
         cancel_schedule(context.application, state.job_id)
@@ -1867,7 +1935,7 @@ async def store_music(context: ContextTypes.DEFAULT_TYPE, msg: Message, caption:
                 text += texts.MUSIC_OR_DRAFT
         else:
             text = (texts.MUSIC_WHERE if drafts else texts.MUSIC_SAVED_NEXT).format(name=title, part=part)
-        await msg.reply_text(text, reply_markup=where_keyboard(drafts, _bs(context).timezone))
+        await msg.reply_text(text, reply_markup=where_keyboard(drafts, _bs(context).timezone, title))
     return True
 
 
@@ -1964,24 +2032,97 @@ def part_keyboard(job_id: str) -> InlineKeyboardMarkup:
     ])
 
 
-async def send_song_parts(context, chat_id: int, job: Job, full: bool) -> None:
-    """🎧: the whole song (the owner types a time), or reel-long pieces of it, each with ✅."""
-    track, name = pipeline.job_track(job, _ps(context))
-    if track is None:
-        await context.bot.send_message(chat_id, texts.MUSIC_PART_NONE)
+USUAL_REEL = 20.0                # seconds of song in a piece to listen to, while the reel's length is not known
+
+
+def song_place(name: str) -> str:
+    """Stands for a job id in the ✂️ buttons of a song that waits for a reel; the tag keeps an old button off
+    the next song."""
+    return f"next-{_tag(name)}"
+
+
+def find_song(context, place: str) -> tuple[str, JobState | None, Path | None, str]:
+    """The song of a ✂️ button → (place, its job or None while it waits, the file, its name). A song that
+    waited when the button was sent may have joined a reel since: then the place is that job."""
+    jobs_dir = _jobs_dir(context)
+    if place.startswith("next-"):
+        track, name = _next_track(context)
+        if track is not None and song_place(name) == place:
+            return place, None, track, name
+        took = [st for st in all_states(jobs_dir) if has_own_song(jobs_dir, st.job_id)
+                and song_place(pipeline.upload_name(Job.open(jobs_dir, st.job_id))) == place]
+        if not took:
+            return place, None, None, ""
+        place = max(took, key=lambda st: st.created).job_id
+    state = JobState.load(jobs_dir, place)
+    if state is None:
+        return place, None, None, ""
+    job = Job.open(jobs_dir, place)
+    if job.file("plan.json").exists():
+        return (place, state, *pipeline.job_track(job, _ps(context)))
+    return place, state, pipeline.uploaded_music(job), pipeline.upload_name(job)
+
+
+def set_song_part(context, state: JobState | None, track: Path, name: str, start: float | str) -> None:
+    """Where the song starts, for a reel that is not rendered yet (or for the song that waits for one)."""
+    if state is None:
+        info = {**_next_info(track.parent), "name": name, "start": start}
+        (track.parent / "next.json").write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
         return
-    context.bot_data["awaiting"][chat_id] = ("music_start", job.id)   # a typed time still works
+    job = Job.open(_jobs_dir(context), state.job_id)
+    if track == pipeline.uploaded_music(job):
+        job.write_json(f"{pipeline.UPLOAD_STEM}.json", _track_info(name, start))
+    if state.status == REVIEW:
+        job.write_json("plan.json", dict(job.read_json("plan.json"), music_start=start))
+
+
+async def song_part(context, query, action: str, place: str, state: JobState | None, track: Path, name: str,
+                    value: str) -> None:
+    """✂️ before anything is rendered: ask for the part, let the owner listen, remember the choice."""
+    chat_id, awaiting = query.message.chat_id, context.bot_data["awaiting"]
+    await query.answer()
+    if action == "mcut":
+        awaiting[chat_id] = ("music_start", place)
+        await query.message.reply_text(texts.MUSIC_PART_ASK, reply_markup=part_keyboard(place))
+    elif action == "mpt":
+        start = music_lib.LOUDEST if value == "L" else music_offset(value, from_top=True)
+        if start is None:
+            return
+        if awaiting.get(chat_id, ("",))[0] == "music_start":
+            awaiting.pop(chat_id, None)
+        set_song_part(context, state, track, name, start)
+        await _close_choice(query)
+        await context.bot.send_message(chat_id, texts.MUSIC_PART_SET.format(part=part_label(start), name=name))
+    else:
+        length, folder = USUAL_REEL, track.parent / "previews"
+        if state is not None and state.status == REVIEW:
+            length = pipeline.load_plan(Job.open(_jobs_dir(context), place), _ps(context)).duration
+        if state is not None:
+            folder = Job.open(_jobs_dir(context), place).file("previews")
+        await send_song_parts(context, chat_id, place, track, name, folder, length, full=action == "mfull")
+
+
+async def _close_choice(query) -> None:
+    """A part was chosen: a piece to listen to stays without its button, the question goes away."""
+    try:
+        if query.message.audio:
+            await query.edit_message_reply_markup(reply_markup=None)
+        else:
+            await query.message.delete()
+    except TelegramError:
+        pass
+
+
+async def send_song_parts(context, chat_id: int, place: str, track: Path, name: str, folder: Path, duration: float,
+                          full: bool) -> None:
+    """🎧: the whole song (the owner types a time), or reel-long pieces of it, each with ✅."""
+    context.bot_data["awaiting"][chat_id] = ("music_start", place)   # a typed time still works
     if full:
         with track.open("rb") as fh:
             await context.bot.send_audio(chat_id, audio=fh, title=name, filename=f"{name}{track.suffix}",
                                          caption=texts.MUSIC_FULL_CAPTION, read_timeout=120, write_timeout=300)
         return
     status = await context.bot.send_message(chat_id, texts.MUSIC_PREVIEWS_MAKING)
-    try:
-        duration = float(job.read_json("draft.json").get("duration") or 20)
-    except (OSError, ValueError, AttributeError):
-        duration = 20.0
-    folder = job.file("previews")
     try:
         items = await asyncio.to_thread(music_lib.previews, track, folder, duration)
         n = 0
@@ -1993,7 +2134,7 @@ async def send_song_parts(context, chat_id: int, job: Job, full: bool) -> None:
                 head = texts.PREVIEW_PIECE.format(n=n)
             label = f"{head} · {at_time(item.start)}–{at_time(item.end)}"
             keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(
-                texts.BTN_THIS_PART, callback_data=f"mpt:{job.id}:{int(item.start)}")]])
+                texts.BTN_THIS_PART, callback_data=f"mpt:{place}:{int(item.start)}")]])
             with item.path.open("rb") as fh:
                 await context.bot.send_audio(chat_id, audio=fh, title=label, performer=name, caption=label,
                                              filename=f"part{int(item.start)}.mp3", reply_markup=keyboard,
@@ -2053,7 +2194,8 @@ async def on_music_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if action == "mk":                       # not the reel being prepared now: the one after it
             info = {**_next_info(track.parent), "name": name, "later": True}
             (track.parent / "next.json").write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
-            await query.edit_message_text(texts.MUSIC_KEPT_NEXT.format(name=name))
+            await query.edit_message_text(texts.MUSIC_KEPT_NEXT.format(name=name),
+                                          reply_markup=InlineKeyboardMarkup([[part_button(song_place(name))]]))
         elif action == "mc":
             _clear(track.parent, "next")
             log.info("deleted the song that waited for the next reel")
@@ -2071,6 +2213,14 @@ async def on_music_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     job_id = rest[0] if rest else ""
     jobs_dir = _jobs_dir(context)
+    if action in ("mcut", "mprev", "mfull", "mpt"):
+        job_id, state, track, name = find_song(context, job_id)
+        if state is None and track is None:
+            await query.answer(texts.MUSIC_NOTHING_WAITING if job_id.startswith("next-") else texts.GONE, show_alert=True)
+            return
+        if track is not None and (state is None or takes_song(state)):
+            await song_part(context, query, action, job_id, state, track, name, rest[1] if len(rest) > 1 else "")
+            return
     state = JobState.load(jobs_dir, job_id)
     if state is None:
         await query.answer(texts.GONE, show_alert=True)
@@ -2096,7 +2246,15 @@ async def on_music_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     if action in ("mprev", "mfull"):                     # 🎧 listen, then choose
         await query.answer()
-        await send_song_parts(context, query.message.chat_id, job, full=action == "mfull")
+        if track is None:
+            await query.message.reply_text(texts.MUSIC_PART_NONE)
+            return
+        try:
+            length = float(job.read_json("draft.json").get("duration") or USUAL_REEL)
+        except (OSError, ValueError, AttributeError):
+            length = USUAL_REEL
+        await send_song_parts(context, query.message.chat_id, job_id, track, name, job.file("previews"), length,
+                              full=action == "mfull")
         return
     start = None
     choice: str | None = None
@@ -2106,7 +2264,7 @@ async def on_music_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.answer()
             return
         awaiting = context.bot_data["awaiting"]
-        if awaiting.get(query.message.chat_id) == ("music_start", job_id):
+        if awaiting.get(query.message.chat_id, ("",))[0] == "music_start":
             awaiting.pop(query.message.chat_id, None)
         label = part_label(start)
     elif action == "ms":
@@ -2130,13 +2288,7 @@ async def on_music_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.answer()
         return
     await query.answer()
-    try:
-        if query.message.audio:                          # a piece to listen to: keep it, drop its button
-            await query.edit_message_reply_markup(reply_markup=None)
-        else:
-            await query.message.delete()
-    except TelegramError:
-        pass
+    await _close_choice(query)
     cancel_schedule(context.application, job_id)
     state.status, state.scheduled_at = QUEUED, None
     state.save(jobs_dir)
@@ -2448,7 +2600,7 @@ def build_app(settings: BotSettings, ps: pipeline_config.Settings) -> Applicatio
     app.add_handler(CallbackQueryHandler(on_loose_button, pattern=r"^fb:"))
     app.add_handler(CallbackQueryHandler(on_remove_button, pattern=r"^(rm:|rmyes:|rmlist$|rmback$)"))
     app.add_handler(CallbackQueryHandler(on_dictated_button, pattern=r"^vc:"))
-    app.add_handler(CallbackQueryHandler(on_plan_button, pattern=r"^(tpl|ord|sb|cov|cvs):"))
+    app.add_handler(CallbackQueryHandler(on_plan_button, pattern=r"^(tpl|ord|sil|sb|cov|cvs):"))
     app.add_handler(CommandHandler("pattern", cmd_pattern))
     app.add_handler(CallbackQueryHandler(on_pattern_button, pattern=r"^pt:"))
     app.add_handler(CommandHandler("preview", cmd_preview))
