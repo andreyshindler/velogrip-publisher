@@ -111,3 +111,5 @@ nav{grid-area:2/2/3/3;align-self:start;background:var(--bg);z-index:1}
 .typing main{grid-template:auto minmax(0,1fr) auto auto/minmax(0,1fr) minmax(0,1fr)}
 }
 @media(prefers-reduced-motion:reduce){#toast{transition:none}}
+.wide + .wide { margin-top: 8px; }
+.wide + .hint { margin-top: 8px; }

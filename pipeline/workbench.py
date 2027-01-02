@@ -175,7 +175,7 @@ def snapshot(job: Job, settings: config.Settings) -> dict:
         "hook": plan.hook, "hook_seconds": plan.hook_seconds,
         "outro": plan_mod.OUTRO_SECONDS if plan.outro else 0,
         "outro_text": settings.brand.get("outro_text", "ונפגש בשבילים"), "handle": settings.brand.get("handle", ""),
-        "music": {"choice": plan.music, "volume": plan.music_volume,
+        "music": {"choice": plan.music, "volume": plan.music_volume, "beat": plan.beat_sync,
                   "start": plan.music_start if plan.music_start is not None else draft.get("music_from", 0.0),
                   "uploaded": (pipeline.upload_name(job) or "") if uploaded else None,
                   "tracks": [t.name for t in music_mod.library(settings.music_dir)]},
@@ -276,6 +276,10 @@ def apply(job: Job, settings: config.Settings, edit: dict) -> tuple[dict, bool, 
         if "volume" in song:
             volume = round(_number(song["volume"], 0.0, MUSIC_MAX), 2)
             changed, data["music_volume"] = changed or volume != plan.music_volume, volume
+        if "beat" in song:
+            if not isinstance(song["beat"], bool):
+                raise EditError("bad")
+            changed, data["beat_sync"] = changed or song["beat"] != plan.beat_sync, song["beat"]
         if "start" in song:
             start = song["start"] if song["start"] == music_mod.LOUDEST else round(_number(song["start"], 0, 3600), 2)
             changed, data["music_start"] = changed or start != plan.music_start, start

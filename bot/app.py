@@ -203,6 +203,9 @@ def draft_text(state: JobState, result: dict) -> str:
     if result.get("music"):
         part = texts.MUSIC_FROM.format(at=at_time(result["music_from"])) if result.get("music_from", 0) >= 0.5 else ""
         summary = f"{summary}\n{texts.DRAFT_MUSIC.format(name=result['music'], part=part)}".strip()
+        on, cuts = result.get("on_beat") or (0, 0)
+        if on:
+            summary += "\n" + texts.DRAFT_BEAT.format(on=on, cuts=cuts)
     if result.get("speech"):
         summary = f"{summary}\n{result['speech']}".strip()
     head = texts.DRAFT.format(rev=rev, duration=result.get("duration", 0), made=made,
@@ -533,7 +536,7 @@ def board_keyboard(job_id: str) -> InlineKeyboardMarkup:
 
 
 def shot_line(shot: dict) -> str:
-    tags = [texts.SHOT_TAGS[k] for k in ("teaser", "broll", "slow", "freeze", "arrow") if shot.get(k)]
+    tags = [texts.SHOT_TAGS[k] for k in ("teaser", "broll", "slow", "freeze", "arrow", "steady") if shot.get(k)]
     if shot.get("badge"):
         tags.append(texts.SHOT_TAGS[shot["badge"]])
     if shot.get("card"):

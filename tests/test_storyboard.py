@@ -190,6 +190,7 @@ class Storyboard(unittest.IsolatedAsyncioTestCase):
         await self.wait(lambda m, f, _: m == "answerCallbackQuery" and "תכנון ישן" in f.get("text", ""), mark)
         self.press(board, "sb:", ":ok")
         draft = await self.video(mark)
+        await asyncio.sleep(0.5)                                         # the job ends a moment after the video
 
         mark = len(self.fake.calls)                                     # a re-edit of the draft, then ✖️
         before = self.plan()

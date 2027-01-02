@@ -78,6 +78,8 @@ a single Russian word inside a Hebrew sentence stays in Hebrew letters.
 - `original_volume` 0–2 (1 = unchanged).
 - `music`: {music_rule}
 - `music_volume` 0–1.5: the music's level where nobody speaks (0.5 = normal, 0.8 = loud for action-only clips); it is lowered automatically under speech, so explanations stay clear.
+- `beat_sync`: leave it out. With music, cuts without speech around them are moved to the nearest beat for \
+you (by half a second at most): never work out beats yourself. false only if the owner does not want that.
 - `ig_caption`: Instagram caption in Hebrew, 1–3 short sentences, warm and direct, at most one emoji, may \
 end with a soft call to book a lesson. No phone numbers, links or prices unless the instruction gives them.
 - `hashtags`: 5–10, Hebrew and English mixed.
@@ -94,6 +96,9 @@ shows what is being said). Use silent riding; never the moment the coach is talk
 the grey padding) to point an arrow at. Only with `freeze`, and only if you can clearly see the thing.
 - `badge`: "cross" (this shows the mistake) or "check" (this shows the right way).
 - `card`: a short Hebrew takeaway on screen during the segment, at most 6 words.
+- `stabilize`: takes the camera shake out of a segment (and trims about 5 % on every side). "auto" (default): \
+done where the camera really shakes. "on" or "off" only when the owner asks, or "off" when something important \
+is at the very edge of the picture{shake}
 - `outro` (top level): true ends the reel with the sign-off card "ונפגש בשבילים" (1.8 s, added for you).
 {template}{revision}
 ## Output
@@ -212,11 +217,63 @@ def language_note(clips: list[dict] | None, language: str = "", also: Sequence[s
                       "else you write (hook, card, ig_caption, summary) is in Hebrew, whatever the speech is.", ""])
 
 
+SHAKY, VERY_SHAKY = 0.6, 5.0       # media.shake_levels: where stabilizing is worth it, and where it can do little
+
+
+def steady_shots(items: list, recordings: Sequence[tuple[float, Sequence[float]]],
+                 previous: EditPlan | None = None) -> None:
+    """Turns the editor's "auto" | "on" | "off" into yes or no. auto: as it was for a shot the last plan had
+    too, else by the measured shake."""
+    for item in items:
+        if not isinstance(item, dict) or isinstance(item.get("stabilize"), bool):
+            continue
+        if item.get("stabilize") in ("on", "off"):
+            item["stabilize"] = item["stabilize"] == "on"
+            continue
+        try:
+            start, end = float(item["start"]), float(item["end"])
+            seen = float(start if item.get("picture") is None else item["picture"])
+        except (KeyError, TypeError, ValueError):
+            continue                                     # from_dict says what is wrong with it
+        before = [s for s in previous.segments
+                  if min(s.end, end) - max(s.start, start) > (end - start) / 2] if previous else []
+        if before:
+            item["stabilize"] = before[0].stabilize
+            continue
+        found = [(min(offset + n + 1, seen + end - start) - max(offset + n, seen), level)
+                 for offset, levels in recordings for n, level in enumerate(levels)
+                 if offset + n < seen + end - start and offset + n + 1 > seen]
+        level = sum(part * value for part, value in found) / sum(part for part, _ in found) if found else 0.0
+        item["stabilize"] = SHAKY <= level <= VERY_SHAKY
+
+
+def _recordings(clips: list[dict] | None, shake: Sequence[float] | None) -> list[tuple[float, Sequence[float]]]:
+    return [(c["offset"], c.get("shake") or []) for c in clips] if clips else [(0.0, shake or [])]
+
+
+def shake_note(recordings: Sequence[tuple[float, Sequence[float]]]) -> str:
+    """Where the camera shakes (the frame grids cannot show it). recordings: (timeline offset, its levels)."""
+    spans: list[list] = []
+    for offset, levels in recordings:
+        for n, level in enumerate(levels):
+            kind = "very shaky" if level > VERY_SHAKY else "shaky" if level >= SHAKY else ""
+            if kind and spans and spans[-1][2] == kind and abs(spans[-1][1] - (offset + n)) < 0.01:
+                spans[-1][1] = offset + n + 1
+            elif kind:
+                spans.append([offset + n, offset + n + 1, kind])
+    if not spans:
+        return "."
+    listed = ", ".join(f"{a:.0f}–{b:.0f}s {kind}" for a, b, kind in spans[:40])
+    return (f". Measured (a still frame cannot show it): {listed}. In a very shaky part it helps only a little: "
+            "prefer steadier footage where there is a choice.")
+
+
 def build_prompt(*, instruction: str, info: MediaInfo, words: list[Word], interval: float,
                  max_seconds: float, previous: EditPlan | None = None, feedback: str = "",
                  uploaded_music: bool = False, tracks: list[str] | None = None,
                  clips: list[dict] | None = None, order: str = "sent", template: str = "",
-                 pattern: str = "", language: str = "", also: Sequence[str] = ()) -> str:
+                 pattern: str = "", language: str = "", also: Sequence[str] = (),
+                 shake: Sequence[float] | None = None) -> str:
     order_rule = ORDER_EDITOR if order == "editor" else ORDER_SENT
     chosen = templates.brief(template, pattern)
     chosen = f"\n## The pattern the owner chose\n{chosen}\n" if chosen else ""
@@ -230,6 +287,7 @@ def build_prompt(*, instruction: str, info: MediaInfo, words: list[Word], interv
             instruction=instruction.strip() or "A short, energetic reel of the best riding moments.",
             clips_section=clips_section(clips, words), max_seconds=max_seconds, revision=revision,
             order_rule=order_rule, template=chosen,
+            shake=shake_note(_recordings(clips, shake)),
             music_rule=music_rule(uploaded_music, tracks or []),
             schema=json.dumps(SCHEMA_EXAMPLE_CLIPS, ensure_ascii=False, indent=1),
         )
@@ -238,7 +296,7 @@ def build_prompt(*, instruction: str, info: MediaInfo, words: list[Word], interv
         duration=info.duration, width=info.width, height=info.height, orientation=info.orientation,
         audio="yes" if info.has_audio else "no", interval=interval, transcript=as_timed_text(words),
         max_seconds=max_seconds, revision=revision, music_rule=music_rule(uploaded_music, tracks or []),
-        order_rule=order_rule, template=chosen,
+        order_rule=order_rule, template=chosen, shake=shake_note(_recordings(clips, shake)),
         schema=json.dumps(SCHEMA_EXAMPLE, ensure_ascii=False, indent=1),
     )
 
@@ -269,7 +327,8 @@ PLAN_SCHEMA = {
                            "speed": {"enum": [0.5, 1]}, "freeze": {"type": "number"},
                            "arrow": {"type": "object", "properties": {"x": {"type": "number"},
                                                                       "y": {"type": "number"}}},
-                           "badge": {"enum": ["", "cross", "check"]}, "card": {"type": "string"}}}},
+                           "badge": {"enum": ["", "cross", "check"]}, "card": {"type": "string"},
+                           "stabilize": {"enum": ["auto", "on", "off"]}}}},
         "framing": {"enum": ["crop", "fit"]},
         "crop_focus": {"type": "number", "minimum": 0, "maximum": 1},
         "hook": {"type": "string"},
@@ -282,6 +341,7 @@ PLAN_SCHEMA = {
         "original_volume": {"type": "number"},
         "music": {"type": "string"},
         "music_volume": {"type": "number"},
+        "beat_sync": {"type": "boolean"},
         "ig_caption": {"type": "string"},
         "hashtags": {"type": "array", "items": {"type": "string"}},
         "summary": {"type": "string"},
@@ -323,7 +383,8 @@ def make_plan(*, job_dir: Path, settings: Settings, instruction: str, info: Medi
               interval: float, max_seconds: float, previous: EditPlan | None = None,
               feedback: str = "", uploaded_music: bool = False, tracks: list[str] | None = None,
               clips: list[dict] | None = None, order: str = "sent", template: str = "",
-              pattern: str = "", language: str = "", also: Sequence[str] = ()) -> EditPlan:
+              pattern: str = "", language: str = "", also: Sequence[str] = (),
+              shake: Sequence[float] | None = None) -> EditPlan:
     cuts = [c["offset"] for c in clips or []][1:]
     if settings.editor != "claude":
         target = previous.duration if previous else min(max_seconds, 30.0)
@@ -342,7 +403,7 @@ def make_plan(*, job_dir: Path, settings: Settings, instruction: str, info: Medi
     prompt = build_prompt(instruction=instruction, info=info, words=words, interval=interval,
                           max_seconds=max_seconds, previous=previous, feedback=feedback,
                           uploaded_music=uploaded_music, tracks=tracks, clips=clips, order=order,
-                          template=template, pattern=pattern, language=language, also=also)
+                          template=template, pattern=pattern, language=language, also=also, shake=shake)
     note = vocab.editor_note()
     if note:
         prompt += "\n\n" + note
@@ -358,6 +419,8 @@ def make_plan(*, job_dir: Path, settings: Settings, instruction: str, info: Medi
                                                               encoding="utf-8")
         try:
             data = reply if isinstance(reply, dict) else extract_json(reply)
+            if isinstance(data.get("segments"), list):
+                steady_shots(data["segments"], _recordings(clips, shake), previous)
             return plan_mod.from_dict(dict(data, order=order, cuts=cuts), source_duration=info.duration,
                                       max_seconds=max_seconds)
         except (PlanError, json.JSONDecodeError) as exc:

@@ -159,7 +159,12 @@ class Workbench(unittest.TestCase):
         plan, changed, _ = self.apply(music={"choice": "אנרגטי", "volume": 0.8, "start": "loudest"})
         self.assertTrue(changed)
         self.assertEqual((plan["music"], plan["music_volume"], plan["music_start"]), ("אנרגטי", 0.8, "loudest"))
-        for bad in ({"choice": "../secret"}, {"choice": "uploaded"}, {"volume": "x"}, {"start": float("nan")}, []):
+        self.assertTrue(plan["beat_sync"])
+        plan, changed, _ = self.apply(music={"beat": False})
+        self.assertEqual((changed, plan["beat_sync"]), (True, False))
+        self.assertFalse(self.apply(music={"beat": True})[1], "that is how it was")
+        for bad in ({"choice": "../secret"}, {"choice": "uploaded"}, {"volume": "x"}, {"start": float("nan")}, [],
+                    {"beat": 1}):
             with self.assertRaises(workbench.EditError):
                 self.apply(music=bad)
 

@@ -7,6 +7,7 @@ import logging
 import math
 import re
 import shutil
+import statistics
 import subprocess
 import threading
 from collections import deque
@@ -209,9 +210,10 @@ def timeline_audio(clips: Sequence[tuple[Path, float, bool]], wav: Path) -> None
 
 
 def contact_sheet(src: Path, out: Path, duration: float, max_frames: int = 30, columns: int = 5, *,
-                  offset: float = 0.0, tag: str = "") -> float:
+                  offset: float = 0.0, tag: str = "", shake: Path | None = None) -> float:
     """A grid of frames with their timestamps, so the editor can see the footage. Returns the interval.
-    offset is added to the timestamps (a clip's place on a several-clip timeline); tag goes before them."""
+    offset is added to the timestamps (a clip's place on a several-clip timeline); tag goes before them.
+    shake: also write how the camera moves there (read by shake_levels), in the same pass over the video."""
     interval = max(1.0, math.ceil(duration / max_frames * 2) / 2)  # 0.5 s steps, at least 1 s
     frames = max(1, min(max_frames, math.floor(duration / interval)))
     rows = math.ceil(frames / columns)
@@ -222,15 +224,52 @@ def contact_sheet(src: Path, out: Path, duration: float, max_frames: int = 30, c
     vf = (f"fps=1/{interval},scale={cell}:{cell}:force_original_aspect_ratio=decrease,"
           f"pad={cell}:{cell}:(ow-iw)/2:(oh-ih)/2:color=0x202020,{label},"
           f"tile={columns}x{rows}:padding=4:margin=4:color=0x000000")
+    if shake is not None:
+        graph = (f"[0:v]split[a][b];[a]{vf}[sheet];[b]fps={SHAKE_FPS},scale={SHAKE_WIDTH}:-2,format=yuv420p,"
+                 f"vidstabdetect=shakiness=5:accuracy=9:result={shake.name}[seen]")
+        try:
+            run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", Path(src).resolve(), "-filter_complex", graph,
+                 "-map", "[sheet]", "-frames:v", "1", "-q:v", "4", Path(out).resolve(),
+                 "-map", "[seen]", "-f", "null", "-"], cwd=shake.parent)
+            return interval
+        except MemoryShort:
+            raise
+        except PipelineError as exc:                     # the editor can do without it
+            log.warning("camera shake not measured: %s", exc)
+            shake.unlink(missing_ok=True)
     run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", src, "-vf", vf, "-frames:v", "1",
          "-q:v", "4", out])
     return interval
 
 
-def _frame_filter(framing: str, focus: float, tag: str = "", source: tuple[int, int] | None = None) -> str:
+SHAKE_FPS, SHAKE_WIDTH = 15, 270       # enough to measure shake, and cheap
+
+
+def shake_levels(moves: Path) -> list[float]:
+    """Camera shake in every second of the video: how far the picture strays from its own smooth path
+    (a moving average over a second), in percent of its width. Held still about 0.2, by hand 0.5–2."""
+    path = [(0.0, 0.0)]
+    for line in moves.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith("Frame"):
+            found = re.findall(r"\(LM (-?\d+) (-?\d+) ", line)
+            dx, dy = (statistics.median(int(m[k]) for m in found) for k in (0, 1)) if found else (0, 0)
+            path.append((path[-1][0] + dx, path[-1][1] + dy))
+    half, seconds = SHAKE_FPS // 2, []
+    for i in range(half, len(path) - half):
+        around = path[i - half:i + half + 1]
+        stray = sum((path[i][k] - sum(p[k] for p in around) / len(around)) ** 2 for k in (0, 1))
+        while len(seconds) <= i // SHAKE_FPS:
+            seconds.append([])
+        seconds[i // SHAKE_FPS].append(stray)
+    return [round(math.sqrt(sum(s) / len(s)) / SHAKE_WIDTH * 100, 2) for s in seconds]
+
+
+def _frame_filter(framing: str, focus: float, tag: str = "", source: tuple[int, int] | None = None,
+                  size: tuple[int, int] = (WIDTH, HEIGHT)) -> str:
     """Filter chain that turns any input into 1080x1920. framing: 'crop' (fill, cut sides) or 'fit' (blurred bg).
     tag keeps the internal pad labels unique when the chain is used once per segment. source = (width, height)
-    of the footage: when the picture has to be enlarged, it is sharpened a little."""
+    of the footage: when the picture has to be enlarged, it is sharpened a little. size: for 'crop', the
+    picture to make (larger when it is stabilized and trimmed afterwards)."""
     focus = min(1.0, max(0.0, focus))
     if framing == "fit":
         return (f"split=2[bg{tag}][fg{tag}];"
@@ -242,7 +281,7 @@ def _frame_filter(framing: str, focus: float, tag: str = "", source: tuple[int, 
     # scaling the whole frame up and cropping, and much less work for the CPU.
     chain = (f"crop='min(iw,ih*{WIDTH}/{HEIGHT})':'min(ih,iw*{HEIGHT}/{WIDTH})'"
              f":x='(iw-ow)*{focus:.3f}':y='(ih-oh)/2',"
-             f"scale={WIDTH}:{HEIGHT}:flags=lanczos")
+             f"scale={size[0]}:{size[1]}:flags=lanczos")
     if source and _crop_upscale(*source) > 1.15:
         chain += ",unsharp=5:5:0.6:5:5:0.0"
     return chain
@@ -284,6 +323,7 @@ class Piece:
     speed: float = 1.0       # 0.5 = slow motion
     freeze: float = 0.0      # seconds the last frame is held (silent)
     mute: bool = False
+    stabilize: bool = False
     picture: tuple[int, float, str, float] | None = None   # B-roll: (input, start, framing, focus)
 
     @property
@@ -312,6 +352,32 @@ def cut_and_frame(src: Path, out: Path, segments: Sequence[tuple[float, float]],
     """Cut the segments out of one source, join them, frame to 1080x1920@30. Returns the output length."""
     return cut_pieces([(src, has_audio, source)], out, [Piece(0, a, b, framing, focus) for a, b in segments],
                       progress=progress)
+
+
+STEADY_MARGIN = 1.12     # the picture is made this much larger, moved against the shake, and trimmed to size
+STEADY_ANGLE = 0.012     # radians it may turn
+STEADY_COST = 4          # time a stabilized second takes, in plain ones (for the progress bar)
+
+
+def _steady_filters(framing: str, focus: float, source: tuple[int, int] | None, moves: str) -> tuple[str, str]:
+    """(the chain vidstabdetect looks at, the whole chain that frames and steadies) for a shot, both on the
+    reel's frame rate. The picture never moves further than its margin, so no empty edges show. Measured on
+    1080p: a hand's shake (1 % of the width) goes down by 3/4, a strong one (3 %) by 2/3; 4K loses no detail."""
+    width, height = WIDTH, HEIGHT
+    if framing == "fit":                                  # steady the picture, not its blurred background
+        scale = min(WIDTH / source[0], HEIGHT / source[1])
+        width, height = (2 * round(side * scale / 2) for side in source)
+    large = tuple(2 * round(side * STEADY_MARGIN / 2) for side in (width, height))
+    frame = (f"scale={large[0]}:{large[1]}:flags=lanczos" if framing == "fit"
+             else _frame_filter("crop", focus, source=source, size=large))
+    # the format is fixed: next to a white flash ffmpeg would choose RGB here, and vid.stab crashes on it
+    first = f"{frame},fps={FPS},setsar=1,format=yuv420p"
+    shift = int((min(large[0] - width, large[1] - height) / 2) * 0.8)
+    steady = (f"{first},vidstabtransform=input={moves}:smoothing=15:optzoom=0:maxshift={shift}"
+              f":maxangle={STEADY_ANGLE},crop={width}:{height},format=yuv420p")
+    if framing == "fit":
+        steady += "," + _frame_filter("fit", focus, source=source)
+    return first, steady
 
 
 # The cut is an intermediate: composite() encodes the reel once more, so encode it fast, near-lossless.
@@ -381,16 +447,19 @@ def cut_pieces(inputs: Sequence[tuple[Path, bool, tuple[int, int] | None]], out:
     work = out.with_name(out.stem + "_pieces")
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
-    total = sum(pc.length for pc in pieces)
+    def cost(pc: Piece) -> float:
+        return pc.length * (STEADY_COST if pc.stabilize and not preview else 1)
+
+    total = sum(cost(pc) for pc in pieces)
     done, position = 0.0, 0.0
     names = []
     half: dict[int, bool] = {}
 
     def seek(index: int, start: float, slow: bool) -> list:
         """Input arguments that open a source at `start`."""
-        src = inputs[index][0]
+        src = Path(inputs[index][0]).resolve()
         if index not in half:
-            half[index] = half_decode_ok(Path(src))
+            half[index] = half_decode_ok(src)
         # slow motion needs every frame: half of a 60 fps clip would stutter at half speed
         skip = ["-skip_frame", "noref"] if half[index] and not slow else []
         return [*skip, "-ss", f"{start:.3f}", "-i", src]
@@ -427,9 +496,25 @@ def cut_pieces(inputs: Sequence[tuple[Path, bool, tuple[int, int] | None]], out:
             timing = ""
             if slow or pc.freeze:       # stop the footage here, so that what follows is the held frame
                 timing = f"trim=duration={pc.end - pc.start:.6f},setpts=(PTS-STARTPTS)/{pc.speed:g},"
-            video = (f"{pin}{timing}{_frame_filter(framing, focus, source=psize)}"
-                     f"{',scale=360:640' if preview else ''},fps={FPS},setsar=1"
-                     f"{transition_filter(pc.transition)},format=yuv420p,tpad=stop_mode=clone:stop=-1[v]")
+            plain = _frame_filter(framing, focus, source=psize)
+            ways = [plain]                                  # how to frame the picture; the last one never fails
+            if pc.stabilize and not preview and psize:
+                moves = f"m{i:03d}.trf"
+                look, steady = _steady_filters(framing, focus, psize, moves)
+                shown = (pc.input, pc.start) if pc.picture is None else pc.picture[:2]
+                watch = None if progress is None else (
+                    lambda f, d=done, c=cost(pc): progress(min(1.0, (d + f * c / 2) / total)))
+                try:
+                    run(["ffmpeg", "-nostdin", "-y", "-v", "error",
+                         *(["-progress", "pipe:1", "-nostats"] if watch else []), *seek(*shown, slow), "-an", "-vf",
+                         f"{timing}{look},vidstabdetect=shakiness=5:accuracy=9:stepsize=12:result={moves}",
+                         "-frames:v", str(frames), "-f", "null", "-"],
+                        cwd=work, on_line=ffmpeg_progress(seconds, watch), timeout=30 * 60)
+                    ways = [steady, plain]
+                except MemoryShort:
+                    raise
+                except PipelineError as exc:
+                    log.warning("shot %d is not stabilized: %s", i + 1, exc)
             audio_in = f"[0:a:{audio_stream(inputs[pc.input][0])}]" if has_audio else "[1:a]"
             effects = "".join([",volume=0" if pc.mute else "", f",atrim=0:{sound:.6f}" if slow or pc.freeze else ""])
             fades = ([] if i and continues(pieces[i - 1], pc) else [f"afade=t=in:d={fade:.3f}"])
@@ -438,13 +523,27 @@ def cut_pieces(inputs: Sequence[tuple[Path, bool, tuple[int, int] | None]], out:
             audio = (f"{audio_in}aresample=48000,aformat=sample_fmts=s16:channel_layouts=stereo{effects},apad,"
                      f"atrim=0:{seconds:.6f},asetpts=PTS-STARTPTS{''.join(',' + f for f in fades)}[a]")
             name = f"p{i:03d}.mov"
-            cmd += ["-filter_complex", f"{video};{audio}", "-map", "[v]", "-map", "[a]",
-                    "-frames:v", str(frames), "-t", f"{seconds:.6f}",
-                    "-c:v", "libx264", *encode, "-pix_fmt", "yuv420p",
-                    "-video_track_timescale", "15360", "-c:a", "pcm_s16le", work / name]
-            report = None if progress is None else (lambda f, d=done, s=seconds: progress(min(1.0, (d + f * s) / total)))
-            run(cmd, on_line=ffmpeg_progress(seconds, report), timeout=30 * 60)
-            done += seconds
+            share = 0.5 if len(ways) > 1 else 0.0           # looking for the shake was the first half
+            report = None if progress is None else (
+                lambda f, d=done, c=cost(pc), s=share: progress(min(1.0, (d + (s + f * (1 - s)) * c) / total)))
+            for framed in ways:
+                video = (f"{pin}{timing}{framed}"
+                         f"{',scale=360:640' if preview else ''},fps={FPS},setsar=1"
+                         f"{transition_filter(pc.transition)},format=yuv420p,tpad=stop_mode=clone:stop=-1[v]")
+                try:
+                    run([*cmd, "-filter_complex", f"{video};{audio}", "-map", "[v]", "-map", "[a]",
+                         "-frames:v", str(frames), "-t", f"{seconds:.6f}",
+                         "-c:v", "libx264", *encode, "-pix_fmt", "yuv420p",
+                         "-video_track_timescale", "15360", "-c:a", "pcm_s16le", name],
+                        cwd=work, on_line=ffmpeg_progress(seconds, report), timeout=30 * 60)
+                    break
+                except MemoryShort:
+                    raise
+                except PipelineError as exc:
+                    if framed is plain:
+                        raise
+                    log.warning("shot %d is not stabilized: %s", i + 1, exc)
+            done += cost(pc)
             names.append(name)
         if not names:
             raise PipelineError("all segments are shorter than a frame")

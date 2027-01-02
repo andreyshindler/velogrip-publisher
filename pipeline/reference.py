@@ -83,8 +83,9 @@ start); transitions cut, zoom punch-in, white flash, fade from black; slow motio
 speech; freeze the last frame 0.5–2 s, with an arrow pointing at something; put riding pictures under the \
 speaking voice; a ✗ or ✓ badge on a shot; a short text card (up to 6 words) during a shot; an opening title (up \
 to 6 words, first seconds); word captions of the speech at the bottom or the center; music under the reel, \
-lowered under speech; a closing card "ונפגש בשבילים". A reel is 5–{max_seconds:.0f} s, always 9:16. Nothing else: \
-no split screen, no other fonts or colors, no stickers, no cutting to the beat, no speed ramps or speeding up, \
+lowered under speech, with the cuts that have no speech around them moved to its beats; taking the camera shake \
+out of a shot (a hand's shake, not hard blows); a closing card "ונפגש בשבילים". A reel is 5–{max_seconds:.0f} s, always 9:16. Nothing else: \
+no split screen, no other fonts or colors, no stickers, no speed ramps or speeding up, \
 no voice-over that was not filmed.
 
 ## Write

@@ -22,11 +22,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
 
-from . import compose, config, download, editor, media, memory, render, transcribe
+from . import beats, compose, config, download, editor, media, memory, render, transcribe
 from . import music as music_mod
 from . import plan as plan_mod
 from .jobs import Job, temporary_job
-from .media import MediaInfo, PipelineError
+from .media import MediaInfo, MemoryShort, PipelineError
 from .plan import EditPlan
 
 log = logging.getLogger("pipeline")
@@ -157,8 +157,9 @@ def prepare(job: Job, source: str, settings: config.Settings, *, language: str |
     transcribe.save(words, job.file("transcript.json"))
 
     progress("frames")
-    interval = media.contact_sheet(src, job.file("contact.jpg"), info.duration)
-    meta = {"source": src.name, "info": info.to_dict(), "contact_interval": interval, "language": spoken, "also": also, "speech": SPEECH_ENGINE,
+    interval = media.contact_sheet(src, job.file("contact.jpg"), info.duration, shake=job.file("shake.trf"))
+    meta = {"source": src.name, "info": info.to_dict(), "contact_interval": interval, "language": spoken,
+            "also": also, "shake": _shake(job, info), "speech": SPEECH_ENGINE,
             "words": len(words), "prepare_seconds": round(time.monotonic() - t0, 1)}
     job.write_json("meta.json", meta)
     log.info("prepared %s: %.1fs %s, %d words", src.name, info.duration, info.orientation, len(words))
@@ -206,7 +207,8 @@ def prepare_many(job: Job, sources: list[str], settings: config.Settings, *, lan
         budget = max(4, min(30, round(SHEET_FRAMES * info.duration / offset)))
         c["sheet"] = f"contact_{n}.jpg"
         c["interval"] = media.contact_sheet(job.file(c["file"]), job.file(c["sheet"]), info.duration, budget,
-                                            offset=c["offset"], tag=f"C{n} ")
+                                            offset=c["offset"], tag=f"C{n} ", shake=job.file("shake.trf"))
+        c["shake"] = _shake(job, info)
         progress("frames", n / len(clips))
     first = infos[0]
     smallest = min(infos, key=lambda i: min(i.width, i.height))
@@ -219,6 +221,18 @@ def prepare_many(job: Job, sources: list[str], settings: config.Settings, *, lan
     job.write_json("meta.json", meta)
     log.info("prepared %d clips, %.1fs together, %d words", len(clips), offset, len(words))
     return meta
+
+
+def _shake(job: Job, info: MediaInfo) -> list[float]:
+    """The camera shake of every second of the clip whose frame grid was just made, in percent of the reel's
+    width (the 9:16 window of a horizontal clip enlarges it); [] when unknown."""
+    moves = job.file("shake.trf")
+    if not moves.exists():
+        return []
+    levels = media.shake_levels(moves)
+    moves.unlink()
+    wider = max(1.0, info.width / (info.height * media.WIDTH / media.HEIGHT))
+    return [round(level * wider, 2) for level in levels]
 
 
 def _info(meta: dict) -> MediaInfo:
@@ -294,18 +308,26 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
                                 previous=previous if feedback else None, feedback=feedback,
                                 uploaded_music=uploaded is not None, tracks=tracks, clips=clips,
                                 order=resolve_order(order, meta, words), template=template, pattern=pattern,
-                                language=meta.get("language", ""), also=meta.get("also", []))
+                                language=meta.get("language", ""), also=meta.get("also", []),
+                                shake=meta.get("shake"))
     quiet_effects(plan, words)
     if plan_override is None and previous is not None and plan.music == previous.music and plan.music_start is None:
         plan.music_start = previous.music_start          # a re-edit keeps the chosen part of the same track
     track, track_name = pick_music(plan, uploaded, settings, upload_name(job))
     if not track:
         plan.music, plan.music_start = "", None
+    music_from, on_beat = 0.0, (0, 0)
+    if track:
+        start = plan.music_start
+        if start is None and plan.music == music_mod.UPLOADED:
+            start = upload_start(job)                    # a time sent with the track ("1:20")
+        music_from = music_mod.resolve_start(track, start, plan.duration)
+        on_beat = cuts_on_beat(plan, track, music_from, words, info.duration, max_seconds)
     job.write_json("plan.json", plan.to_dict())
     t_plan = time.monotonic()
     if plan_only:
         return {"job": job.id, "plan_only": True, "duration": round(plan.duration, 1), "summary": plan.summary,
-                "music": track_name, "segments": [asdict(s) for s in plan.segments]}
+                "music": track_name, "on_beat": on_beat, "segments": [asdict(s) for s in plan.segments]}
 
     progress("cut")
     inputs, pieces = cut_list(job, meta, plan)
@@ -314,12 +336,7 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
         if settings.voice_clean and info.has_audio and plan.original_volume > 0.01:
             media.clean_voice(job.file("edit.mp4"), speech=any(plan.map_span(w.start, w.end) for w in words))
     bed = None
-    music_from = 0.0
     if track:
-        start = plan.music_start
-        if start is None and plan.music == music_mod.UPLOADED:
-            start = upload_start(job)                    # a time sent with the track ("1:20")
-        music_from = music_mod.resolve_start(track, start, duration)
         speech = []
         if info.has_audio and plan.original_volume > 0.05:   # duck only under speech that is heard
             speech = [piece for w in words for piece in plan.map_span(w.start, w.end)]
@@ -363,12 +380,33 @@ def draft(job: Job, settings: config.Settings, *, instruction: str = "", feedbac
         "summary": plan.summary,
         "music": track_name,
         "music_from": round(music_from, 1),
+        "on_beat": on_beat,
         "segments": [asdict(s) for s in plan.segments],
         "timing": {"plan": round(t_plan - t0, 1), "cut+compose": round(t_render - t_plan, 1),
                    "render": round(time.monotonic() - t_render, 1)},
     }
     job.write_json("draft.json", summary)
     return summary
+
+
+def cuts_on_beat(plan: EditPlan, track: Path, music_from: float, words: list, source_duration: float,
+                 max_seconds: float) -> tuple[int, int]:
+    """Moves the plan's cuts to the music's beats → (cuts on a beat, cuts in the reel); (0, 0) when the owner
+    does not want it or the music has no clear beat."""
+    if not plan.beat_sync or len(plan.segments) < 2:
+        return 0, 0
+    try:
+        found = beats.find(track, music_from, plan.duration + beats.MAX_SHIFT)
+    except MemoryShort:
+        raise
+    except PipelineError as exc:                         # a reel with its cuts as planned is fine too
+        log.warning("no beats: %s", exc)
+        return 0, 0
+    if not found:
+        return 0, 0
+    on, cuts = beats.snap(plan, found, words, source_duration=source_duration, max_seconds=max_seconds)
+    log.info("%d of %d cuts are on a beat", on, cuts)
+    return on, cuts
 
 
 def resolve_order(order: str, meta: dict, words: list) -> str:
@@ -423,7 +461,7 @@ def segment_pieces(meta: dict, plan: EditPlan, s: plan_mod.Segment) -> list[medi
         framing, focus = look(k)
         pieces.append(media.Piece(k, round(a - lo, 3), round(b - lo, 3), framing, focus,
                                   s.transition if n == 0 else "cut",           # it starts the shot
-                                  s.speed, s.freeze if n == len(parts) - 1 else 0.0, s.mute, picture))
+                                  s.speed, s.freeze if n == len(parts) - 1 else 0.0, s.mute, s.stabilize, picture))
     return pieces
 
 
@@ -489,7 +527,7 @@ def storyboard(job: Job, settings: config.Settings) -> tuple[list[dict], Path]:
         said = "" if s.mute else " ".join(w.text for w in words if s.start <= (w.start + w.end) / 2 < s.end)
         shots.append({"n": n, "seconds": round(s.reel_length, 1), "clip": index + 1 if meta.get("clips") else None,
                       "text": said, "teaser": s.teaser, "slow": s.speed != 1.0, "freeze": bool(s.freeze),
-                      "arrow": bool(s.arrow), "badge": s.badge, "card": s.card, "broll": s.picture is not None})
+                      "arrow": bool(s.arrow), "steady": s.stabilize, "badge": s.badge, "card": s.card, "broll": s.picture is not None})
     image = job.file("storyboard.jpg")
     media.grid(frames, image)
     shutil.rmtree(folder, ignore_errors=True)

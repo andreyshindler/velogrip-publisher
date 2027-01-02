@@ -37,6 +37,7 @@ class Segment:
     badge: str = ""                # "cross" (the mistake) | "check" (the right way)
     card: str = ""                 # a short takeaway on screen
     arrow: list[float] | None = None   # [x, y] fractions of the source picture to point at
+    stabilize: bool = False        # take the camera shake out (crops a little)
 
     @property
     def length(self) -> float:
@@ -56,7 +57,7 @@ class Segment:
     def plain(self) -> bool:
         """Nothing but a cut of the footage: may be joined with a neighbour."""
         return not (self.teaser or self.speed != 1.0 or self.freeze or self.picture is not None
-                    or self.badge or self.card or self.arrow)
+                    or self.badge or self.card or self.arrow or self.stabilize)
 
 
 @dataclass
@@ -80,6 +81,7 @@ class EditPlan:
     music: str = ""                      # "" | "uploaded" (the owner's track) | a library track name
     music_volume: float = 0.5            # music level between sentences; lowered automatically under speech
     music_start: float | str | None = None   # where in the track to start: seconds, "loudest", or None (default)
+    beat_sync: bool = True               # with music: cuts without speech move to the nearest beat (beats.py)
     ig_caption: str = ""
     hashtags: list[str] = field(default_factory=list)
     summary: str = ""
@@ -250,7 +252,8 @@ def _segment(item: Any, source_duration: float) -> Segment | None:
     badge = item.get("badge") if item.get("badge") in BADGES else ""
     return Segment(round(start, 3), round(end, 3), focus, transition, teaser, speed,
                    round(_num(item.get("freeze"), 0.0, 0.0, MAX_FREEZE), 2), picture, badge,
-                   str(item.get("card") or "").strip()[:40], arrow)
+                   str(item.get("card") or "").strip()[:40], arrow,
+                   item.get("stabilize") is True and arrow is None)      # an arrow needs the picture where it was
 
 
 def from_dict(data: dict, *, source_duration: float, max_seconds: float, keep_order: bool = False) -> EditPlan:
@@ -323,6 +326,7 @@ def from_dict(data: dict, *, source_duration: float, max_seconds: float, keep_or
         music=str(data.get("music") or "").strip()[:80],
         music_volume=_num(data.get("music_volume"), 0.5, 0.0, 1.5),
         music_start=music_start(data.get("music_start")),
+        beat_sync=data.get("beat_sync") is not False,
         ig_caption=str(data.get("ig_caption") or "").strip()[:2000],
         hashtags=[str(h).strip() for h in hashtags if str(h).strip()][:15],
         summary=str(data.get("summary") or "").strip(),

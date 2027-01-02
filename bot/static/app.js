@@ -191,6 +191,7 @@ function changes() {
   const m = E.music, b = B.music;
   if (m.choice !== b.choice) add(1, "מוזיקה: " + trackName(m.choice));
   if (m.choice && m.volume !== b.volume) add(1, `עוצמת המוזיקה: ${Math.round(m.volume * 100)}%`);
+  if (m.choice && (m.beat ?? b.beat) !== b.beat) add(1, m.beat ? "חיתוכים לפי הקצב" : "חיתוכים בלי קשר לקצב");
   if (m.choice && m.start !== (m.choice === b.choice ? b.start : 0)) add(1, "השיר מתחיל: " + startName(m.start));
   if (!same(E.cover, B.cover) && E.cover) add(0, "תמונת שער חדשה");
   if (E.caption.trim() !== B.caption.trim()) add(D.status === "review" ? 1 : 0, "הטקסט לפוסט עודכן");
@@ -222,6 +223,7 @@ function body() {
     caption: E.caption, ask: E.ask, music: {}};
   if (m.choice !== b.choice) out.music.choice = m.choice;
   if (m.choice && m.volume !== b.volume) out.music.volume = m.volume;
+  if (m.choice && (m.beat ?? b.beat) !== b.beat) out.music.beat = m.beat;
   if (m.choice && m.start !== (m.choice === b.choice ? b.start : 0)) out.music.start = m.start;
   const c = coverTime();
   if (c !== null) out.cover = c;
@@ -235,7 +237,7 @@ const still = (o, off) => {
   return media("still", `?k=${D.proxy.key}&at=${Math.max(0, x).toFixed(2)}`);
 };
 const TAGS = m => [m.clip && `סרטון ${m.clip}`, m.teaser && "טיזר", m.speed !== 1 && "הילוך איטי", m.freeze && "עצירה",
-  m.picture !== null && "תמונה ממקום אחר", m.arrow && "חץ", m.badge === "cross" && "✗", m.badge === "check" && "✓",
+  m.picture !== null && "תמונה ממקום אחר", m.arrow && "חץ", m.stabilize && "ייצוב", m.badge === "cross" && "✗", m.badge === "check" && "✓",
   m.card && `כרטיס: ${m.card}`].filter(Boolean);
 const VIEW = {
   shots: () => `<p class="hint">חיצים לשינוי הסדר. לחיצה על שוט פותחת קיצור והארכה.</p>` + layout().map((o, i) => {
@@ -266,7 +268,9 @@ const VIEW = {
       <input type="range" id="volume" min="0" max="${m.volume > 1 ? 150 : 100}" step="5" value="${Math.round(m.volume * 100)}">
       <label for="from">מאיפה בשיר: <span id="fromNow">${startName(m.start)}</span></label>
       <input type="range" id="from" min="0" max="${Math.max(30, Math.floor(lengths[m.choice] || 180) - 5)}" step="1" value="${m.start === "loudest" ? 0 : m.start}">
-      <button class="wide" data-loudest>קח את החלק הכי חזק</button>` : "")
+      <button class="wide" data-loudest>קח את החלק הכי חזק</button>
+      <button class="wide" data-beat aria-pressed="${m.beat}">חיתוכים לפי הקצב: ${m.beat ? "כן" : "לא"}</button>
+      <p class="hint">כשזה פועל, חיתוך בלי דיבור זז עד חצי שנייה אל הפעימה הקרובה.</p>` : "")
       + `<p class="hint top">כאן שומעים את השיר לבד. בריל הוא נחלש מעצמו כשמדברים, וזה נשמע אחרי העדכון. שיר חדש: שלח אותו לבוט בצ'אט.</p>`;
   },
   cover: () => {
@@ -453,6 +457,7 @@ document.addEventListener("click", e => {
   else if (d.track !== undefined) change(() => { const b = B.music; E.music.choice = d.track; E.music.start = d.track === b.choice ? b.start : 0; });
   else if (d.hear) { if (hearing === d.hear) { song.pause(); music(); } else hear(d.hear, d.hear === E.music.choice && E.music.start !== "loudest" ? E.music.start : 0); }
   else if (d.loudest !== undefined) change(() => { E.music.start = "loudest"; });
+  else if (d.beat !== undefined) change(() => { E.music.beat = !E.music.beat; });
   else if (d.cover) { const [id, off] = two(d.cover).map(Number), o = layout().find(o => o.s.id === id); change(() => { E.cover = {id, off}; }); stop(); seek(o.a + off); }
   else if (d.here !== undefined) { const o = at(t); change(() => { E.cover = {id: o.s.id, off: Math.round(100 * (t - o.a)) / 100}; }); toast("זו תמונת השער"); }
   else if (d.delete !== undefined) {
@@ -524,7 +529,7 @@ window.addEventListener("resize", () => { if (D) paint(); });
 function take(data) {
   D = data;
   E = {shots: D.shots.map(({id, start, end}) => ({id, start, end})), lines: {}, hook: D.hook,
-    music: {choice: D.music.choice, volume: D.music.volume, start: D.music.start}, cover: null, caption: D.caption, ask: ""};
+    music: {choice: D.music.choice, volume: D.music.volume, start: D.music.start, beat: D.music.beat}, cover: null, caption: D.caption, ask: ""};
   D.length = total();
   if (D.cover !== null) { const o = at(D.cover); E.cover = {id: o.s.id, off: Math.round(100 * (D.cover - o.a)) / 100}; }
   B = copy(E); past = []; picked = null; before = null;
