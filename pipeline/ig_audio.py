@@ -12,6 +12,8 @@ cuts need the beat.
 from __future__ import annotations
 
 import logging
+import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,6 +24,8 @@ from .publish import IGConfig, PublishError, _api
 log = logging.getLogger(__name__)
 
 MAX_SONG_BYTES = 60_000_000
+MAX_SONGS = 12           # looked at per search
+FIELDS = "audio_id,title,display_artist,duration_in_ms,download_url"
 
 
 @dataclass(frozen=True)
@@ -38,6 +42,7 @@ class Song:
 
 
 def _song(row: dict) -> Song | None:
+    """None without a file: "download_url" is null for some songs."""
     song_id, url = str(row.get("audio_id") or row.get("id") or ""), str(row.get("download_url") or "")
     if not song_id or not url.startswith("http"):
         return None
@@ -49,16 +54,43 @@ def _song(row: dict) -> Song | None:
                 str(row.get("display_artist") or "").strip()[:60], seconds, url)
 
 
+def _rows(data: dict) -> list[dict]:
+    """The songs in a reply: {"audio": [...]}; any other list of songs is taken too, the documentation shows none."""
+    lists = [data.get("audio"), *data.values()]
+    return next((rows for found in lists if isinstance(found, list)
+                 and (rows := [r for r in found if isinstance(r, dict) and (r.get("audio_id") or r.get("id"))])), [])
+
+
+def _with_file(s: requests.Session, cfg: IGConfig, row: dict) -> Song | None:
+    """The search may leave the file out; the song's own details have it."""
+    found = _song(row)
+    song_id = str(row.get("audio_id") or row.get("id"))
+    if found or not re.fullmatch(r"\w+", song_id):
+        return found
+    try:
+        details = _api(s, "GET", f"{cfg.graph}/{song_id}", cfg, params={"user_id": cfg.user_id, "fields": FIELDS},
+                       retries=0)
+    except PublishError as exc:
+        log.warning("no details of Instagram song %s: %s", song_id, exc)
+        return None
+    return _song({**row, **details, "audio_id": song_id})
+
+
 def search(cfg: IGConfig, words: str = "", session: requests.Session | None = None) -> list[Song]:
     """Songs that fit the words (English works best), or the trending ones. Raises PublishError with Instagram's
     reason when the account may not use this."""
+    s = session or requests.Session()
     params = {"audio_type": "music", "user_id": cfg.user_id}
     if words:
         params["search_query"] = words
-    data = _api(session or requests.Session(), "GET", f"{cfg.graph}/ig_audio", cfg, params=params)
-    rows = data.get("data") if isinstance(data.get("data"), list) else []
-    found = [s for s in (_song(r) for r in rows if isinstance(r, dict)) if s]
-    log.info("Instagram songs for %r: %d, %d of them can be downloaded", words or "trending", len(rows), len(found))
+    data = _api(s, "GET", f"{cfg.graph}/ig_audio", cfg, params=params)
+    rows = _rows(data)
+    with ThreadPoolExecutor(4) as pool:
+        found = [song for song in pool.map(lambda row: _with_file(s, cfg, row), rows[:MAX_SONGS]) if song]
+    log.info("Instagram songs for %r: %d, %d of the first %d can be downloaded (reply: %s; a song: %s)",
+             words or "trending", len(rows), len(found), MAX_SONGS,
+             ", ".join(f"{k}[{len(v)}]" if isinstance(v, list) else k for k, v in data.items()) or "empty",
+             ", ".join(rows[0]) if rows else "-")           # names of fields only
     return found
 
 

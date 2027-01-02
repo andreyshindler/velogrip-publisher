@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from pipeline import download
+from pipeline import download, ig_audio
 from pipeline import plan as plan_mod
 from pipeline import run as pipeline_run
 from tests.test_storyboard import OWNER, ReelCase
@@ -250,6 +250,11 @@ class Songs(ReelCase):
         del self.fake.ig["audio_error"]
         mark = len(self.fake.calls)
         self.fake.send_text(OWNER, "/igcheck")
+        await self.said("לא החזיר שירים", mark)
+        self.fake.files["777"] = self.song
+        self.fake.ig["songs"] = {"": ["777"]}
+        mark = len(self.fake.calls)
+        self.fake.send_text(OWNER, "/igcheck")
         await self.said("שירים מאינסטגרם: עובד", mark)
         self.assertTrue(self.bot_app.instagram_ready())
 
@@ -263,6 +268,14 @@ class Songs(ReelCase):
         self.fake.send_text(OWNER, "בוקר #a #b #c #d #e #f")
         said = await self.said("הכיתוב עודכן")
         self.assertIn("עד 5 האשטגים", said["text"])
+
+
+class Reply(unittest.TestCase):
+    def test_the_list_is_found(self):
+        row = {"audio_id": "1", "title": "a"}
+        self.assertEqual(ig_audio._rows({"audio": [row], "paging": {}}), [row])
+        self.assertEqual(ig_audio._rows({"data": [row, "x"]}), [row])
+        self.assertEqual(ig_audio._rows({"audio": [], "paging": {}}), [])
 
 
 class Plan(unittest.TestCase):

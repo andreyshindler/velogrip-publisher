@@ -1187,7 +1187,8 @@ async def cmd_igcheck(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await msg.reply_text(texts.IG_FAILED.format(error=clip(str(exc), 600)))
         return
     try:
-        songs = texts.IG_OK_SONGS.format(n=len(await asyncio.to_thread(_instagram_songs, "")))
+        n = len(await asyncio.to_thread(_instagram_songs, ""))
+        songs = texts.IG_OK_SONGS.format(n=n) if n else texts.IG_EMPTY_SONGS
     except PublishError as exc:
         songs = texts.IG_NO_SONGS.format(error=clip(str(exc), 300))
     await msg.reply_text(texts.IG_OK.format(username=info.get("username"), count=info.get("media_count"),

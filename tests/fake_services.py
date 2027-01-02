@@ -295,10 +295,11 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send({"error": {"message": ig["audio_error"], "code": 10}}, 403)
             found = ig.get("songs", {}).get(params.get("search_query", ""), [])
             ig.setdefault("searches", []).append(params.get("search_query"))
-            return self._send({"data": [{"audio_id": s, "title": f"Song {s}", "display_artist": "Band",
-                                         "duration_in_ms": 30000, "audio_type": "music",
-                                         "download_url": f"{self.fake.url}/file/bot1/{s}" if s in self.fake.files else None}
-                                        for s in found]})
+            return self._send({"audio": [{"audio_id": s, "title": f"Song {s}", "display_artist": "Band",
+                                          "duration_in_ms": 30000, "audio_type": "music"} for s in found]})
+        if verb == "GET" and any(parts[0] in found for found in ig.get("songs", {}).values()):
+            return self._send({"audio_id": parts[0], "download_url":
+                               f"{self.fake.url}/file/bot1/{parts[0]}" if parts[0] in self.fake.files else None})
         if verb == "GET" and parts[0] in ig["containers"]:
             c = ig["containers"][parts[0]]
             c["polls"] += 1
