@@ -26,7 +26,9 @@ HASHTAG = re.compile(r"(?<!\S)#\w\S*")
 
 
 class PublishError(RuntimeError):
-    pass
+    def __init__(self, message: str, code: int | None = None):
+        super().__init__(message)
+        self.code = code             # the Graph API's error code
 
 
 @dataclass(frozen=True)
@@ -74,7 +76,8 @@ def _api(session: requests.Session, method: str, url: str, cfg: IGConfig, *, ret
         if r.status_code >= 400 or "error" in data:
             err = data.get("error", data)
             msg = err.get("error_user_msg") or err.get("message") if isinstance(err, dict) else str(err)
-            raise PublishError(f"Instagram API error ({r.status_code}): {msg}")
+            raise PublishError(f"Instagram API error ({r.status_code}): {msg}",
+                               err.get("code") if isinstance(err, dict) else None)
         return data
     raise PublishError("unreachable")
 

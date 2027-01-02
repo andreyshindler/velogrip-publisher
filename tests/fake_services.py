@@ -304,6 +304,19 @@ class _Handler(BaseHTTPRequestHandler):
             c = ig["containers"][parts[0]]
             c["polls"] += 1
             return self._send({"status_code": "FINISHED" if c["polls"] > 1 else "IN_PROGRESS", "id": parts[0]})
+        if verb == "GET" and parts[-1] == "media":
+            return self._send({"data": ig.get("media", [])})
+        if verb == "GET" and parts[-1] == "insights":
+            if ig.get("insights_error"):
+                return self._send({"error": ig["insights_error"]}, 400)
+            numbers, asked = ig.get("insights", {}).get(parts[0], {}), params.get("metric", "").split(",")
+            unknown = [n for n in asked if n in ig.get("unknown_metrics", ())]
+            if unknown or parts[0] in ig.get("gone", ()):
+                return self._send({"error": {"message": f"(#100) not available: {unknown}", "code": 100}}, 400)
+            return self._send({"data": [{"name": n, "period": "lifetime", "values": [{"value": numbers[n]}],
+                                         "id": f"{parts[0]}/insights/{n}/lifetime"} for n in asked if n in numbers]})
+        if verb == "GET" and parts[0] in ig.get("gone", ()):
+            return self._send({"error": {"message": "does not exist", "code": 100}}, 400)
         if verb == "GET" and parts[0].startswith("m"):
             return self._send({"permalink": f"https://www.instagram.com/reel/FAKE{parts[0]}/", "id": parts[0]})
         if verb == "GET" and len(parts) > 1 and parts[1] == "content_publishing_limit":

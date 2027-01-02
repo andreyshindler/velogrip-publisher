@@ -31,6 +31,7 @@ from telegram.ext import (Application, ApplicationBuilder, ApplicationHandlerSto
 
 from pipeline import config as pipeline_config
 from pipeline import ig_audio
+from pipeline import insights
 from pipeline import download as pipeline_download
 from pipeline import media
 from pipeline import memory
@@ -44,7 +45,7 @@ from pipeline import vocab as vocab_lib
 from pipeline.jobs import Job
 from pipeline.publish import HASHTAG, HASHTAG_LIMIT, IGConfig, PublishError, account, publish_reel
 
-from . import deploy, logs, prefs, texts, web
+from . import deploy, logs, prefs, reports, texts, web
 from .progress import NEW, PLAN, PLAN_NEW, RENDER, REVISE, STYLE, Timings, Tracker, clock
 from .config import BotSettings, load
 from .state import (CHOOSING, DRAFT, FAILED, PUBLISHING, QUEUED, REVIEW, SCHEDULED, WORKING, JobState,
@@ -1166,11 +1167,139 @@ async def do_publish(app: Application, job_id: str, *, note: str = "") -> None:
         await app.bot.send_message(state.chat_id, "👇", reply_markup=draft_keyboard(job_id))
         return
     log.info("done %s → published", job_id)
+    remember_reel(state, job, res)
     job.cleanup()   # published: nothing to keep
     app.bot_data.setdefault("published", {})[job_id] = res.get("permalink") or ""    # for the edit screen
     await set_status(app.bot, state.chat_id, status.message_id,
                      texts.PUBLISHED.format(link=res.get("permalink") or "(הלינק לא זמין עדיין)"))
     await remove_buttons(app.bot, state.chat_id, state.draft_message_id)
+
+
+# ------------------------------------------------------------------------------- how the published reels do
+def remember_reel(state: JobState, job: Job, published: dict) -> None:
+    """What the reel was made of, for its report: the job's folder is about to be deleted."""
+    try:
+        def read(name: str) -> dict:
+            try:
+                return job.read_json(name)
+            except (OSError, ValueError):
+                return {}
+        plan, draft = read("plan.json"), read("draft.json")
+        own = next((p["name"] for p in prefs.patterns() if p["text"] == state.pattern), None) if state.pattern else None
+        reports.add({
+            "id": published["media_id"], "link": published.get("permalink") or "", "at": time.time(),
+            "title": plan.get("hook") or reports.title_of(state.caption),
+            "template": f"📌 {own}" if own else texts.TEMPLATE_NAMES.get(state.template, texts.TEMPLATE_NAMES["free"]),
+            "seconds": draft.get("duration") or 0, "shots": len(plan.get("segments") or []),
+            "song": bool(draft.get("music") or draft.get("instagram_audio")),
+            "speech": not read("meta.json").get("silent")})
+    except Exception:                     # it is published; only its report would know less
+        log.exception("the published reel was not added to the reports")
+
+
+def _read_numbers(reel: dict) -> dict | None:
+    """Its numbers now; None when it is not on Instagram any more."""
+    cfg = IGConfig.from_env()
+    try:
+        found = insights.metrics(cfg, reel["id"])
+    except insights.NoAccess:
+        raise
+    except PublishError as exc:
+        if exc.code == insights.BAD_REQUEST and not insights.exists(cfg, reel["id"]):
+            log.info("reel %s is not on Instagram any more", reel["id"])
+            return None
+        raise
+    log.info("numbers of reel %s (%.1f days): %s", reel["id"], (time.time() - reel["at"]) / reports.DAY, found)
+    return {**found, "read": time.time()}
+
+
+async def collect_numbers(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Hourly: the numbers that are due, and a report on a reel that is 3 days old."""
+    app = context.application
+    try:
+        reports.merge(await asyncio.to_thread(lambda: insights.recent(IGConfig.from_env())))
+        for reel in reports.load():
+            for day in reports.due(reel):
+                try:
+                    found = await asyncio.to_thread(_read_numbers, reel)
+                except insights.NoAccess:
+                    raise
+                except PublishError as exc:        # only this one: tried again in an hour
+                    log.warning("the numbers of reel %s were not read: %s", reel["id"], exc)
+                    continue
+                await numbers_open(app, True)
+                if found is None:
+                    reports.update(reel["id"], gone=True)
+                elif day:
+                    reports.update(reel["id"], checks={str(day): found})
+                else:
+                    reports.update(reel["id"], now=found)
+    except insights.NoAccess as exc:
+        log.warning("Instagram does not let the bot read numbers: %s", exc)
+        await numbers_open(app, False)
+    except (PublishError, OSError) as exc:
+        log.warning("the reels' numbers were not read: %s", exc)
+    await send_reports(app)
+
+
+async def numbers_open(app: Application, allowed: bool) -> None:
+    """Tell the owner once that the permission is missing, and once that it works."""
+    if prefs.load().get("numbers") == allowed:
+        return
+    prefs.save(numbers=allowed)
+    for chat_id in _bs(app).allowed_users:
+        await app.bot.send_message(chat_id, texts.NUMBERS_OPEN if allowed else texts.NUMBERS_CLOSED)
+
+
+async def send_reports(app: Application) -> None:
+    if not 9 <= datetime.now(_bs(app).timezone).hour < 21:
+        return                            # in the morning
+    reels = reports.load()
+    for reel in reels:
+        if reel.get("reported") or reel.get("gone") or not reports.at_first(reel):
+            continue
+        reports.update(reel["id"], reported=True)
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(texts.BTN_OPEN_REEL, url=reel["link"])]]) \
+            if reel.get("link") else None
+        text = reports.report(reel, [e for e in reels if e is not reel and not e.get("gone")])
+        for chat_id in _bs(app).allowed_users:
+            await app.bot.send_message(chat_id, text, reply_markup=keyboard)
+        log.info("sent the report of reel %s", reel["id"])
+
+
+async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """All the latest reels, with the numbers of this moment."""
+    msg = await update.effective_message.reply_text(texts.REPORT_READING)
+    note = ""
+    try:
+        reports.merge(await asyncio.to_thread(lambda: insights.recent(IGConfig.from_env())))
+        shown = [e for e in reports.load() if not e.get("gone")][:10]
+        if shown:                         # the first alone: without permission one question is enough
+            async def read(some: list[dict]) -> list:
+                return await asyncio.gather(*(asyncio.to_thread(_read_numbers, e) for e in some),
+                                            return_exceptions=True)
+            first = await read(shown[:1])
+            if isinstance(first[0], insights.NoAccess):
+                raise first[0]
+            worked = False
+            for reel, found in zip(shown, first + await read(shown[1:])):
+                if isinstance(found, BaseException):
+                    log.warning("no numbers of reel %s: %s", reel["id"], found)
+                elif found is None:
+                    reports.update(reel["id"], gone=True)
+                else:
+                    reports.update(reel["id"], now=found)
+                    worked = True
+            if worked:
+                prefs.save(numbers=True)
+    except insights.NoAccess:
+        prefs.save(numbers=False)
+        await msg.edit_text(texts.NUMBERS_CLOSED)
+        return
+    except (PublishError, OSError) as exc:
+        log.warning("the reels' numbers were not read: %s", exc)
+        note = "\n\n" + texts.REPORT_OLD.format(error=html.escape(clip(str(exc), 300)))
+    await msg.edit_text(reports.summary(reports.load(), html.escape, _bs(context).timezone) + note, parse_mode="HTML")
 
 
 def cancel_schedule(app: Application, job_id: str) -> None:
@@ -1277,6 +1406,14 @@ async def cmd_igcheck(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         songs = texts.IG_OK_SONGS.format(n=n) if n else texts.IG_EMPTY_SONGS
     except PublishError as exc:
         songs = texts.IG_NO_SONGS.format(error=clip(str(exc), 300))
+    try:
+        reels = await asyncio.to_thread(lambda: insights.recent(IGConfig.from_env()))
+        if reels:
+            await asyncio.to_thread(_read_numbers, reels[0])
+            songs += texts.IG_OK_NUMBERS
+    except PublishError as exc:
+        songs += texts.IG_NO_NUMBERS if isinstance(exc, insights.NoAccess) else \
+            texts.IG_FAILED_NUMBERS.format(error=clip(str(exc), 300))
     await msg.reply_text(texts.IG_OK.format(username=info.get("username"), count=info.get("media_count"),
                                             used=info.get("quota_used"), total=info.get("quota_total")) + songs)
 
@@ -3048,6 +3185,7 @@ async def post_init(app: Application) -> None:
                                    ("vocab", "מילים שהתמלול למד"),
                                    ("pattern", "התבניות שלך לרילס"),
                                    ("preview", "אישור שוטים לפני רינדור: כן/לא"),
+                                   ("report", "איך הרילס שפורסמו מצליחים"),
                                    ("igcheck", "בדיקת החיבור לאינסטגרם"),
                                    ("reminder", "תזכורת: לשלוח כקובץ"),
                                    ("style", "תבנית מריל לדוגמה"),
@@ -3060,6 +3198,7 @@ async def post_init(app: Application) -> None:
     # a plain asyncio task: Application.stop() would wait forever for an app.create_task() loop
     app.bot_data["worker"] = asyncio.get_running_loop().create_task(worker(app))
     app.job_queue.run_repeating(sweep, interval=3600, first=60, name="sweep")
+    app.job_queue.run_repeating(collect_numbers, interval=3600, first=90, name="numbers")
     app.job_queue.run_repeating(report_deploy, interval=5, first=1, name="deploy-report")
     log.info("bot ready (version %s, local Bot API: %s)", deploy.version(), _bs(app).local_mode)
 
@@ -3108,6 +3247,7 @@ def build_app(settings: BotSettings, ps: pipeline_config.Settings) -> Applicatio
     app.add_handler(CallbackQueryHandler(on_pattern_button, pattern=r"^pt:"))
     app.add_handler(CommandHandler("preview", cmd_preview))
     app.add_handler(CommandHandler("igcheck", cmd_igcheck))
+    app.add_handler(CommandHandler("report", cmd_report))
     app.add_handler(CommandHandler("reminder", cmd_reminder))
     app.add_handler(CommandHandler("edit", cmd_edit))
     app.add_handler(MessageHandler(filters.AUDIO | filters.Document.AUDIO, on_audio))

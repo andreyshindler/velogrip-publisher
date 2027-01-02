@@ -53,6 +53,7 @@ HELP = """🚵 שלום! אני הבוט של VeloGrip לרילס.
 /multi   ריל אחד מכמה סרטונים
 /vocab   מילים שהתמלול למד מהתיקונים שלך
 /style   תבנית מריל לדוגמה (/style + לינק)
+/report  איך הרילס שפורסמו מצליחים
 /status  מה בעבודה ומה מתוזמן
 /cancel  ביטול הפעולה שמחכה לתשובה שלך, או עצירת העבודה
 /deploy  עדכון הבוט לגרסה האחרונה מ-GitHub
@@ -383,6 +384,9 @@ IG_OK = "✅ החיבור לאינסטגרם תקין: @{username}\nפוסטים
 IG_OK_SONGS = "\n🎵 שירים מאינסטגרם: עובד ({n} שירים חמים זמינים עכשיו)"
 IG_EMPTY_SONGS = "\n🎵 שירים מאינסטגרם: החשבון מורשה, אבל אינסטגרם לא החזיר שירים שאפשר להשתמש בהם"
 IG_NO_SONGS = "\n🎵 שירים מאינסטגרם: לא זמין בחשבון הזה ({error})"
+IG_OK_NUMBERS = "\n📊 נתונים על הרילס: עובד"
+IG_NO_NUMBERS = "\n📊 נתונים על הרילס: חסרה הרשאה. איך מוסיפים: /report"
+IG_FAILED_NUMBERS = "\n📊 נתונים על הרילס: הבדיקה נכשלה ({error})"
 IG_FAILED = "❌ החיבור לאינסטגרם לא עובד:\n{error}"
 
 # pinned at the top of the chat. One line, so the pin bar shows all of it; the marks keep the arrow pointing
@@ -439,3 +443,61 @@ EDIT_ERRORS = {
     "bad": "משהו בשינוי לא תקין. נסה שוב.",
     "server": "משהו נכשל אצלי. נסה שוב בעוד רגע.",
 }
+
+# ---- 📊 reports on published reels (bot/reports.py)
+REPORT_READING = "📊 אוסף נתונים מאינסטגרם…"
+REPORT_HEAD = "📊 שלושה ימים אחרי הפרסום: \"{title}\""
+REPORT_VIEWS = "👁️ צפיות: {n}"
+REPORT_REACH = " ({n} אנשים)"
+VIEWS_MORE = "📈 פי {x} מהרגיל אצלך"
+VIEWS_LESS = "📉 פחות מהרגיל אצלך ({n})"
+VIEWS_USUAL = "➖ בערך כמו הרגיל אצלך"
+REPORT_WATCH = "⏱️ צפו בממוצע {s} שניות"
+REPORT_WATCH_OF = " מתוך {total} ({part})"
+REPORT_SKIP = "⏭️ דילגו ב-3 השניות הראשונות: {p}"
+REPORT_COUNTS = {"likes": "❤️ {n}", "comments": "💬 {n}", "saved": "🔖 {n} שמירות", "shares": "↗️ {n} שיתופים"}
+BTN_OPEN_REEL = "📲 פתח באינסטגרם"
+NO_TITLE = "ריל בלי כותרת"
+NO_NUMBERS = "אין עדיין נתונים"
+
+ADVICE_FEW_VIEWS = "💡 עדיין מעט צפיות, אז המספרים לא אומרים הרבה."
+ADVICE_EARLY = "💡 צריך עוד כמה רילס כדי לדעת מה הרגיל אצלך ולהשוות."
+ADVICE_HALF = ("💡 בממוצע צפו בפחות מחצי הריל. בריל הבא כדאי לנסות גרסה קצרה יותר, "
+               "או להתחיל ברגע החזק.")
+ADVICE_OPENING = ("💡 יותר אנשים מהרגיל דילגו כבר בהתחלה. בריל הבא כדאי לפתוח ברגע הכי חזק, "
+                  "ולבחור כותרת אחרת מבין ההצעות.")
+ADVICE_SHORTER = "💡 צפו בחלק קטן יותר מהרגיל. בריל הבא כדאי לקצר, או להשאיר רק את השוטים החזקים."
+ADVICE_SAVE = ("💡 שמרו ושיתפו פחות מהרגיל. בריל הבא כדאי לסיים בטיפ ברור ששווה לשמור, "
+               "או לבקש בכיתוב לשתף עם חבר לרכיבה.")
+ADVICE_GOOD = "💡 הריל הזה עבד טוב מהרגיל. כדאי לעשות עוד אחד באותו סגנון."
+ADVICE_USUAL = "💡 הריל הזה דומה לרגיל אצלך. בריל הבא אפשר לנסות שינוי אחד: פתיחה, אורך או שיר."
+
+REPORT_LIST = "📊 <b>הרילס שלך</b>"
+REPORT_NOTHING = "📊 אין עדיין רילס בחשבון. אחרי הפרסום הראשון הנתונים יופיעו כאן."
+REPORT_LEGEND = "👁️ צפיות · ⏱️ זמן צפייה ממוצע · ⏭️ דילגו בהתחלה · 🔖 שמירות · ↗️ שיתופים"
+REPORT_OLD = "⚠️ הנתונים לא עודכנו עכשיו:\n{error}"
+WAYS = {"template": "תבנית", "length": "אורך", "song": "מוזיקה", "speech": "דיבור"}
+LENGTHS = ("עד 15 שניות", "16 עד 30 שניות", "מעל 30 שניות")
+WITH_SONG, NO_SONG = "עם שיר", "בלי שיר"
+WITH_SPEECH, NO_SPEECH = "עם דיבור", "בלי דיבור"
+COMPARED_HEAD = "🏆 <b>מה מקבל יותר צפיות אצלך</b>"
+COMPARED = "• {way}: {best} ({top} צפיות, {n} רילס) מול {worst} ({low}, {k} רילס)"
+COMPARED_NOTE = "זה כיוון, לא הוכחה: יש עדיין מעט רילס."
+COMPARED_LATER = ("📈 אחרי {need} רילס שפורסמו דרך הבוט אוכל להשוות תבניות, אורך ומוזיקה. "
+                  "יש כרגע {have} עם נתונים של 3 ימים.")
+COMPARED_SAME = "📈 אין עדיין הבדל ברור בין תבניות, אורך או מוזיקה."
+
+NUMBERS_OPEN = "✅ הנתונים על הרילס מחוברים. אשלח דוח שלושה ימים אחרי כל פרסום, ובכל רגע אפשר /report"
+NUMBERS_CLOSED = """📊 כדי לשלוח דוחות על הרילס חסרה לי הרשאה אחת באינסטגרם: instagram_manage_insights
+
+1️⃣ במחשב: developers.facebook.com ← My Apps ← VeloGrip Reels ← Use cases. בשימוש של אינסטגרם לחץ Customize, \
+ובשורה instagram_manage_insights לחץ Add.
+2️⃣ business.facebook.com/settings ← Users ← System users ← velogrip-reels-bot ← Generate token. בחר את \
+VeloGrip Reels, תוקף Never, וסמן את שלוש ההרשאות:
+instagram_basic
+instagram_content_publish
+instagram_manage_insights
+3️⃣ בשרת הרץ את הפקודה, והדבק בה את הטוקן החדש (הוא לא יוצג):
+~/projects/velogrip-publisher/deploy/ig-token.sh
+
+🔒 את הטוקן לא שולחים בצ'אט, לא כאן ולא בשום מקום אחר. הפרסום ממשיך לעבוד כרגיל גם בלי זה."""
